@@ -1,0 +1,41 @@
+iata,name,city,country,region,lat,lon,timezone
+JFK,John F. Kennedy Intl,New York,United States,North America,40.6413,-73.7781,America/New_York
+IAD,Washington Dulles Intl,Washington,United States,North America,38.9531,-77.4565,America/New_York
+ATL,Hartsfield-Jackson Atlanta Intl,Atlanta,United States,North America,33.6407,-84.4277,America/New_York
+ORD,O'Hare Intl,Chicago,United States,North America,41.9742,-87.9073,America/Chicago
+DFW,Dallas/Fort Worth Intl,Dallas,United States,North America,32.8998,-97.0403,America/Chicago
+DEN,Denver Intl,Denver,United States,North America,39.8561,-104.6737,America/Denver
+LAX,Los Angeles Intl,Los Angeles,United States,North America,33.9416,-118.4085,America/Los_Angeles
+SFO,San Francisco Intl,San Francisco,United States,North America,37.6213,-122.379,America/Los_Angeles
+SEA,Seattle-Tacoma Intl,Seattle,United States,North America,47.4502,-122.3088,America/Los_Angeles
+MIA,Miami Intl,Miami,United States,North America,25.7959,-80.287,America/New_York
+YYZ,Toronto Pearson Intl,Toronto,Canada,North America,43.6777,-79.6248,America/Toronto
+MEX,Mexico City Intl,Mexico City,Mexico,Latin America,19.4361,-99.0719,America/Mexico_City
+GRU,Sao Paulo/Guarulhos Intl,Sao Paulo,Brazil,Latin America,-23.4356,-46.4731,America/Sao_Paulo
+BOG,El Dorado Intl,Bogota,Colombia,Latin America,4.7016,-74.1469,America/Bogota
+SCL,Arturo Merino Benitez Intl,Santiago,Chile,Latin America,-33.393,-70.7858,America/Santiago
+LHR,London Heathrow,London,United Kingdom,Europe,51.47,-0.4543,Europe/London
+CDG,Paris Charles de Gaulle,Paris,France,Europe,49.0097,2.5479,Europe/Paris
+FRA,Frankfurt am Main,Frankfurt,Germany,Europe,50.0379,8.5622,Europe/Berlin
+AMS,Amsterdam Schiphol,Amsterdam,Netherlands,Europe,52.3105,4.7683,Europe/Amsterdam
+MAD,Adolfo Suarez Madrid-Barajas,Madrid,Spain,Europe,40.4983,-3.5676,Europe/Madrid
+FCO,Rome Fiumicino,Rome,Italy,Europe,41.8003,12.2389,Europe/Rome
+IST,Istanbul Airport,Istanbul,Turkey,Europe,41.2753,28.7519,Europe/Istanbul
+DXB,Dubai Intl,Dubai,United Arab Emirates,Middle East,25.2532,55.3657,Asia/Dubai
+DOH,Hamad Intl,Doha,Qatar,Middle East,25.2731,51.6081,Asia/Qatar
+RUH,King Khalid Intl,Riyadh,Saudi Arabia,Middle East,24.9578,46.6989,Asia/Riyadh
+CAI,Cairo Intl,Cairo,Egypt,Africa,30.1219,31.4056,Africa/Cairo
+ADD,Addis Ababa Bole Intl,Addis Ababa,Ethiopia,Africa,8.9779,38.7993,Africa/Addis_Ababa
+NBO,Jomo Kenyatta Intl,Nairobi,Kenya,Africa,-1.3192,36.9278,Africa/Nairobi
+LOS,Murtala Muhammed Intl,Lagos,Nigeria,Africa,6.5774,3.3212,Africa/Lagos
+JNB,O.R. Tambo Intl,Johannesburg,South Africa,Africa,-26.1367,28.2411,Africa/Johannesburg
+BJL,Banjul Intl,Banjul,Gambia,Africa,13.338,-16.6522,Africa/Banjul
+DEL,Indira Gandhi Intl,Delhi,India,Asia,28.5562,77.1,Asia/Kolkata
+BOM,Chhatrapati Shivaji Maharaj Intl,Mumbai,India,Asia,19.0896,72.8656,Asia/Kolkata
+DAC,Hazrat Shahjalal Intl,Dhaka,Bangladesh,Asia,23.8433,90.3978,Asia/Dhaka
+SIN,Singapore Changi,Singapore,Singapore,Asia,1.3644,103.9915,Asia/Singapore
+HKG,Hong Kong Intl,Hong Kong,China,Asia,22.308,113.9185,Asia/Hong_Kong
+NRT,Narita Intl,Tokyo,Japan,Asia,35.772,140.3929,Asia/Tokyo
+ICN,Incheon Intl,Seoul,South Korea,Asia,37.4602,126.4407,Asia/Seoul
+SYD,Sydney Kingsford Smith,Sydney,Australia,Oceania,-33.9399,151.1753,Australia/Sydney
+AKL,Auckland Airport,Auckland,New Zealand,Oceania,-37.0082,174.785,Pacific/Auckland

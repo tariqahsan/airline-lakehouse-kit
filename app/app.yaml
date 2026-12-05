@@ -1,0 +1,20 @@
+command: ["python", "app.py"]
+env:
+  # SQL warehouse the app queries. Add it under the app's Resources with the key "sql-warehouse"
+  # (e.g. "Serverless Starter Warehouse", permission "Can use"); its ID is injected here.
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: CATALOG
+    value: "mma_catalog"
+  - name: SCHEMA
+    value: "mma"
+  # seconds the gold data is cached in the app before it re-queries the warehouse
+  - name: CACHE_TTL_SECONDS
+    value: "300"
+  # most recent multi-leg itineraries sent to the browser
+  - name: MAX_ITINERARIES
+    value: "3000"
+  # CARTO dark basemap. CARTO requires a key (free ones at carto.com/basemaps/apikey);
+  # without one every tile shows "API KEY REQUIRED".
+  - name: BASEMAP_URL
+    value: "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=cb1_2r4t_1_4c867a0b5c50c91fcf8112e7"

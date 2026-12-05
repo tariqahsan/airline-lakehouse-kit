@@ -1,0 +1,5 @@
+flask
+pandas
+pyarrow
+databricks-sql-connector
+databricks-sdk

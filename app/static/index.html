@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Airline Route Explorer</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root{--bg:#0a0e1a;--panel:#111a2e;--panel2:#0d1424;--line:#1e2b45;--cyan:#4fc3f7;--txt:#c7d3e8;--dim:#6b7a99}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font-family:"SFMono-Regular",Consolas,Menlo,monospace;font-size:13px}
+  header{display:flex;align-items:center;gap:20px;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .brand{color:var(--cyan);font-weight:700;letter-spacing:2px;font-size:14px}
+  .sub{color:var(--dim);font-size:11px}
+  .stat{color:var(--dim);font-size:10px;letter-spacing:1px}
+  .stat b{color:var(--txt);font-size:15px;display:block}
+  .tog{display:inline-flex;border:1px solid #2a5a8c;border-radius:4px;overflow:hidden}
+  .tog button{background:#0d2136;color:var(--dim);border:none;font-family:inherit;font-size:10px;padding:4px 11px;cursor:pointer;letter-spacing:1px}
+  .tog button.active{background:#1a4a7c;color:#cfe6ff}
+  .wrap{display:flex;height:calc(100vh - 56px)}
+  .left{width:350px;min-width:300px;border-right:1px solid var(--line);display:flex;flex-direction:column}
+  .search{padding:12px 14px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  .search input,.search select{width:100%;background:#0a1220;border:1px solid var(--line);color:var(--txt);padding:8px 10px;border-radius:7px;font-family:inherit;font-size:12px;outline:none}
+  .search input:focus,.search select:focus{border-color:var(--cyan)}
+  .search label{display:block;font-size:9px;color:var(--dim);letter-spacing:1px;margin:9px 0 3px}
+  .hint{font-size:9px;color:var(--dim);margin-top:4px;line-height:1.5}
+  .summary{padding:8px 14px;color:var(--dim);font-size:11px;border-bottom:1px solid var(--line)}
+  .summary b{color:var(--cyan)}
+  .results{flex:1;overflow:auto;padding:6px 8px}
+  .item{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin:6px 4px;padding:7px 10px;cursor:pointer}
+  .item:hover{border-color:#2a5a8c}
+  .item.sel{border-color:var(--cyan)}
+  .item .hd{display:flex;justify-content:space-between;gap:8px;font-size:12px}
+  .item .od{color:var(--cyan);font-weight:700}
+  .item .meta{color:var(--dim);font-size:10px;margin-top:3px}
+  .sect{font-size:9px;letter-spacing:1.5px;color:var(--dim);margin:12px 6px 2px}
+  .chain{display:flex;flex-wrap:wrap;align-items:center;gap:2px;line-height:1.9;margin-top:5px}
+  .node{background:#0d1424;border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:10px}
+  .lnk{display:inline-flex;flex-direction:column;align-items:center;margin:0 2px;font-size:8px;color:var(--dim)}
+  .lnk .seg{width:30px;height:3px;border-radius:2px;margin:1px 0}
+  .right{flex:1;position:relative}
+  #map{position:absolute;inset:0;background:#0a0e1a}
+  .leaflet-container{background:#0a0e1a}
+  .legend{position:absolute;bottom:16px;left:16px;z-index:800;background:rgba(10,14,26,.92);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:10px;max-width:250px}
+  .legend .row{display:flex;align-items:center;gap:7px;margin:3px 0}
+  .legend .bar{width:140px;height:9px;border-radius:2px}
+  .legend .ends{display:flex;justify-content:space-between;width:140px;color:var(--dim);font-size:9px}
+  .legend .t{color:var(--dim);font-size:9px;letter-spacing:1px;margin:6px 0 3px}
+  .mapctrl{position:absolute;top:12px;right:12px;z-index:900;display:flex;flex-direction:column;gap:4px}
+  .mapctrl button{width:34px;height:34px;background:rgba(13,33,54,.95);border:1px solid #2a5a8c;color:#8fd0ff;font-size:15px;border-radius:6px;cursor:pointer;font-family:inherit}
+  .leaflet-tooltip{background:#0d1b2e;color:var(--txt);border:1px solid #1e3a6e;border-radius:8px;box-shadow:0 6px 22px rgba(0,0,0,.55);font-family:inherit;padding:0}
+  .leaflet-tooltip:before{display:none}
+  .leaflet-popup-content-wrapper{background:#0d1b2e;color:var(--txt);border:1px solid #1e3a6e;border-radius:8px;box-shadow:0 6px 22px rgba(0,0,0,.55);font-family:inherit}
+  .leaflet-popup-content{margin:0;line-height:1.35}
+  .leaflet-popup-tip{background:#0d1b2e;border:1px solid #1e3a6e}
+  .leaflet-container a.leaflet-popup-close-button{color:#8fd0ff}
+  .card{min-width:200px;padding:9px 11px 8px}
+  .card .lbl{font-size:8px;letter-spacing:1.5px;color:var(--dim);text-transform:uppercase}
+  .card .nm{font-size:12px;font-weight:700;color:var(--cyan)}
+  .card .div{height:1px;background:#1e3a6e;margin:6px 0}
+  .card .r{display:flex;justify-content:space-between;gap:16px;font-size:11px;padding:1px 0}
+  .card .r .k{color:var(--dim)}
+  /* ant trail: dashes march from origin to destination */
+  .ant{stroke-dasharray:4 12;stroke-linecap:round;animation:ant 1.2s linear infinite}
+  .paused .ant{animation-play-state:paused}
+  @keyframes ant{to{stroke-dashoffset:-16}}
+  .leaflet-tooltip.stoplbl{background:rgba(10,14,26,.85);border-color:#2a5a8c;color:#e8f0ff;box-shadow:none}
+  .err{position:absolute;top:60px;left:50%;transform:translateX(-50%);z-index:2000;background:#3a1620;color:#ffd0d6;border:1px solid #ef5a6b;border-radius:8px;padding:12px 16px;max-width:720px;white-space:pre-wrap;font-size:11px;display:none}
+  .loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:1500;color:var(--dim);letter-spacing:2px;background:rgba(10,14,26,.7)}
+</style></head>
+<body>
+<header>
+  <div><div class="brand">AIRLINE ROUTE EXPLORER</div>
+       <div class="sub" id="sub">gold tables &middot; ant-trail routes</div></div>
+  <div class="tog" id="metricTog"><button data-m="ontime" class="active">ON-TIME %</button><button data-m="delay">AVG ARR DELAY</button><button data-m="volume">FLIGHTS</button></div>
+  <div class="tog" id="antTog"><button data-a="on" class="active">ANTS ON</button><button data-a="off">PAUSE</button></div>
+  <div class="stat">FLIGHTS<b id="s-flights">-</b></div>
+  <div class="stat">ROUTES<b id="s-routes">-</b></div>
+  <div class="stat">AIRPORTS<b id="s-airports">-</b></div>
+  <div class="stat">SHOWN<b id="s-shown">-</b></div>
+</header>
+<div class="wrap">
+  <div class="left">
+    <div class="search">
+      <input id="q" placeholder="Airport (JFK, London), route (JFK>SIN) or itinerary (IT004117)" autocomplete="off"/>
+      <div class="hint">Type an airport code or city, two codes for a city pair, or an itinerary id.</div>
+      <label>AIRLINE</label>
+      <select id="airline"><option value="">All airlines</option></select>
+      <label>DIRECTION (airport search)</label>
+      <select id="dir"><option value="both">Departing and arriving</option><option value="out">Departing only</option><option value="in">Arriving only</option></select>
+      <label>MIN FLIGHTS PER ROUTE: <span id="minv">1</span></label>
+      <input id="minf" type="range" min="1" max="60" value="1" style="padding:0"/>
+    </div>
+    <div class="summary" id="summary">Loading gold tables&hellip;</div>
+    <div class="results" id="results"></div>
+  </div>
+  <div class="right">
+    <div id="map"></div>
+    <div class="mapctrl"><button id="zreset" title="Reset view">&#8635;</button></div>
+    <div class="legend">
+      <div class="t" id="legTitle">ROUTE COLOR &middot; ON-TIME %</div>
+      <div class="row"><span class="bar" id="legBar"></span></div>
+      <div class="ends"><span id="legLo"></span><span id="legHi"></span></div>
+      <div class="t">ANTS</div>
+      <div class="row">march origin &rarr; destination</div>
+      <div class="row">slower ants = more average delay</div>
+      <div class="row">thicker trail = more flights</div>
+      <div class="t">AIRPORTS</div>
+      <div class="row">circle size = traffic &middot; color = avg departure delay</div>
+    </div>
+    <div class="err" id="err"></div>
+    <div class="loading" id="loading">LOADING&hellip;</div>
+  </div>
+</div>
+
+<script>
+// NOTE: no JavaScript template literals (backticks) on purpose - some copy/transfer paths escape them.
+var D = null;                         // payload from /api/data
+var metric = 'ontime', airline = '', minFlights = 1;
+var AP = {};                          // iata -> airport row
+var routeLayer, nodeLayer, pathLayer;
+var selectedKey = null;
+
+var map = L.map('map', {zoomControl: true, worldCopyJump: true, minZoom: 2}).setView([22, 15], 2);
+// Basemap tile URL comes from BASEMAP_URL in app.yaml (app.py fills it in when serving this page)
+var BASEMAP_URL = __BASEMAP_URL__;
+L.tileLayer(BASEMAP_URL,
+  {subdomains: 'abcd', maxZoom: 19, attribution: '&copy; OpenStreetMap contributors &copy; CARTO'}).addTo(map);
+routeLayer = L.layerGroup().addTo(map);
+pathLayer  = L.layerGroup().addTo(map);
+nodeLayer  = L.layerGroup().addTo(map);
+
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function num(v, d){ return v == null ? 'n/a' : Number(v).toLocaleString(undefined, {maximumFractionDigits: d == null ? 0 : d}); }
+function mins(v){ return v == null ? 'n/a' : (v > 0 ? '+' : '') + Math.round(v) + ' min'; }
+function row(k, v){ return '<div class="r"><span class="k">' + k + '</span><span>' + v + '</span></div>'; }
+
+// ── colors ────────────────────────────────────────────────────────────────
+function mix(a, b, t){ return a.map(function(x, i){ return Math.round(x + (b[i] - x) * t); }); }
+function hex(c){ return '#' + c.map(function(v){ return v.toString(16).padStart(2, '0'); }).join(''); }
+var G = [46,204,113], A = [240,165,58], R = [239,90,107];
+var B0 = [30,79,122], B1 = [79,195,247], B2 = [224,247,255];
+function ramp(t, lo, mid, hi){ t = Math.max(0, Math.min(1, t)); return hex(t < .5 ? mix(lo, mid, t / .5) : mix(mid, hi, (t - .5) / .5)); }
+var VOL_MAX = 1;
+function routeColor(r){
+  if (metric === 'ontime') return r.on_time_pct == null ? '#5f76a8' : ramp((95 - r.on_time_pct) / 35, G, A, R);   // 95%+ green, 60% red
+  if (metric === 'delay')  return r.avg_arr_delay_min == null ? '#5f76a8' : ramp(r.avg_arr_delay_min / 30, G, A, R); // 0 green, 30 min red
+  return ramp(Math.sqrt(r.flights / VOL_MAX), B0, B1, B2);
+}
+function delayColor(v){ return v == null ? '#5f76a8' : ramp(v / 30, G, A, R); }
+function updateLegend(){
+  var t = {ontime: 'ON-TIME %', delay: 'AVG ARRIVAL DELAY', volume: 'FLIGHTS'}[metric];
+  document.getElementById('legTitle').innerHTML = 'ROUTE COLOR &middot; ' + t;
+  var bar = metric === 'volume' ? [B0, B1, B2] : [G, A, R];
+  document.getElementById('legBar').style.background = 'linear-gradient(90deg,' + bar.map(hex).join(',') + ')';
+  document.getElementById('legLo').textContent = {ontime: '95%+', delay: '0 min', volume: 'few'}[metric];
+  document.getElementById('legHi').textContent = {ontime: '60% or less', delay: '30+ min', volume: num(VOL_MAX) + ' flights'}[metric];
+}
+
+// ── geometry: great-circle arc, slightly bowed so A->B and B->A don't overlap ──
+function arc(a, b, n){
+  var r = Math.PI / 180, la1 = a[0]*r, lo1 = a[1]*r, la2 = b[0]*r, lo2 = b[1]*r;
+  var d = 2 * Math.asin(Math.sqrt(Math.pow(Math.sin((la2-la1)/2), 2) + Math.cos(la1)*Math.cos(la2)*Math.pow(Math.sin((lo2-lo1)/2), 2)));
+  if (d < 1e-6) return [a, b];
+  n = n || Math.max(8, Math.round(d * 40));
+  var pts = [], prev = null;
+  for (var i = 0; i <= n; i++){
+    var f = i / n, A1 = Math.sin((1-f)*d) / Math.sin(d), B1_ = Math.sin(f*d) / Math.sin(d);
+    var x = A1*Math.cos(la1)*Math.cos(lo1) + B1_*Math.cos(la2)*Math.cos(lo2);
+    var y = A1*Math.cos(la1)*Math.sin(lo1) + B1_*Math.cos(la2)*Math.sin(lo2);
+    var z = A1*Math.sin(la1) + B1_*Math.sin(la2);
+    var lat = Math.atan2(z, Math.sqrt(x*x + y*y)) / r, lon = Math.atan2(y, x) / r;
+    if (prev !== null){ while (lon - prev > 180) lon -= 360; while (lon - prev < -180) lon += 360; }
+    prev = lon; pts.push([lat, lon]);
+  }
+  // bow to the right of travel (perpendicular offset, peaks mid-route)
+  var s = pts[0], e = pts[pts.length - 1], dy = e[0] - s[0], dx = e[1] - s[1], len = Math.sqrt(dx*dx + dy*dy) || 1;
+  var k = Math.min(4, len * 0.06);
+  return pts.map(function(p, i){ var w = Math.sin(Math.PI * i / n) * k; return [p[0] - dx / len * w, p[1] + dy / len * w]; });
+}
+// copies shifted by 360 so a trans-Pacific arc also joins its end airport on the main map
+function worldCopies(pts){
+  var out = [pts], mx = -1e9, mn = 1e9;
+  pts.forEach(function(p){ mx = Math.max(mx, p[1]); mn = Math.min(mn, p[1]); });
+  if (mx > 180)  out.push(pts.map(function(p){ return [p[0], p[1] - 360]; }));
+  if (mn < -180) out.push(pts.map(function(p){ return [p[0], p[1] + 360]; }));
+  return out;
+}
+
+// draw one ant-trail route; returns the moving polylines
+function antTrail(layer, a, b, color, weight, seconds, tip, onClick){
+  var made = [];
+  worldCopies(arc(a, b)).forEach(function(pts){
+    L.polyline(pts, {color: color, weight: weight + 2, opacity: .14, interactive: false}).addTo(layer);   // the track
+    var ant = L.polyline(pts, {color: color, weight: weight, opacity: .95, className: 'ant'}).addTo(layer);
+    var el = ant.getElement(); if (el) el.style.animationDuration = seconds.toFixed(2) + 's';
+    if (tip) ant.bindTooltip(tip, {sticky: true, direction: 'top', opacity: 1});
+    if (onClick) ant.on('click', onClick);
+    made.push(ant);
+  });
+  return made;
+}
+
+// ── data shaping ──────────────────────────────────────────────────────────
+// With "All airlines", merge the per-airline rows of a city pair into one route (flight-weighted)
+function currentRoutes(){
+  var rows = D.routes.filter(function(r){ return !airline || r.airline_code === airline; });
+  var by = {};
+  rows.forEach(function(r){
+    var k = r.origin + '>' + r.destination, m = by[k];
+    if (!m){ m = by[k] = {key: k, origin: r.origin, destination: r.destination, origin_city: r.origin_city, dest_city: r.dest_city,
+             a: [r.origin_lat, r.origin_lon], b: [r.dest_lat, r.dest_lon], distance_km: r.distance_km,
+             airlines: [], flights: 0, cancelled: 0, diverted: 0, passengers: 0, _ot: 0, _otn: 0, _dd: 0, _ad: 0, _lf: 0, p90: null}; }
+    var landed = r.flights - r.cancelled - r.diverted;
+    m.airlines.push(r.airline_code); m.flights += r.flights; m.cancelled += r.cancelled; m.diverted += r.diverted;
+    m.passengers += r.passengers || 0;
+    if (r.on_time_pct != null){ m._ot += r.on_time_pct * landed; m._otn += landed; }
+    m._dd += (r.avg_dep_delay_min || 0) * r.flights; m._ad += (r.avg_arr_delay_min || 0) * r.flights;
+    m._lf += (r.load_factor_pct || 0) * r.flights;
+    m.p90 = Math.max(m.p90 == null ? -1e9 : m.p90, r.p90_arr_delay_min == null ? -1e9 : r.p90_arr_delay_min);
+  });
+  return Object.values(by).map(function(m){
+    m.on_time_pct = m._otn ? m._ot / m._otn : null; m.avg_dep_delay_min = m._dd / m.flights;
+    m.avg_arr_delay_min = m._ad / m.flights; m.load_factor_pct = m._lf / m.flights; return m;
+  }).filter(function(m){ return m.flights >= minFlights; });
+}
+function badness(r){ return metric === 'ontime' ? 100 - (r.on_time_pct == null ? 100 : r.on_time_pct)
+                          : metric === 'delay' ? r.avg_arr_delay_min : r.flights; }
+
+function routeCard(r){
+  return '<div class="card"><div class="lbl">Route &middot; ' + esc(r.airlines.join(', ')) + '</div>'
+    + '<div class="nm">' + esc(r.origin) + ' &rarr; ' + esc(r.destination) + '</div>'
+    + '<div style="color:var(--dim);font-size:10px">' + esc(r.origin_city) + ' to ' + esc(r.dest_city) + ' &middot; ' + num(r.distance_km) + ' km</div>'
+    + '<div class="div"></div>'
+    + row('Flights', num(r.flights)) + row('On-time (&le;15 min)', r.on_time_pct == null ? 'n/a' : '<b style="color:' + routeColor(r) + '">' + num(r.on_time_pct, 1) + '%</b>')
+    + row('Avg departure delay', mins(r.avg_dep_delay_min)) + row('Avg arrival delay', mins(r.avg_arr_delay_min))
+    + row('90th pct arrival delay', mins(r.p90 < -1e8 ? null : r.p90))
+    + row('Cancelled / diverted', num(r.cancelled) + ' / ' + num(r.diverted))
+    + row('Passengers', num(r.passengers)) + row('Load factor', num(r.load_factor_pct, 1) + '%') + '</div>';
+}
+function airportCard(a){
+  return '<div class="card"><div class="lbl">Airport</div><div class="nm">' + esc(a.iata) + ' &middot; ' + esc(a.city) + '</div>'
+    + '<div style="color:var(--dim);font-size:10px">' + esc(a.name) + ', ' + esc(a.country) + '</div><div class="div"></div>'
+    + row('Departures', num(a.departures)) + row('Arrivals', num(a.arrivals))
+    + row('Avg departure delay', '<b style="color:' + delayColor(a.avg_dep_delay_min) + '">' + mins(a.avg_dep_delay_min) + '</b>')
+    + row('Avg arrival delay', mins(a.avg_arr_delay_min)) + row('Cancelled departures', num(a.cancelled_departures))
+    + row('Passengers', num(a.passengers)) + row('Airlines', num(a.airlines)) + '</div>';
+}
+
+// ── drawing ───────────────────────────────────────────────────────────────
+function drawAirports(focus){
+  nodeLayer.clearLayers();
+  var maxT = 1; D.airports.forEach(function(a){ maxT = Math.max(maxT, a.departures + a.arrivals); });
+  D.airports.forEach(function(a){
+    var hot = focus && focus.has(a.iata);
+    var rad = 3 + 9 * Math.sqrt((a.departures + a.arrivals) / maxT);
+    [-360, 0, 360].forEach(function(off){          // world copies, so arcs across the date line meet an airport
+      L.circleMarker([a.lat, a.lon + off], {radius: rad, color: hot ? '#ffffff' : '#0a0e1a', weight: hot ? 2 : 1,
+          fillColor: delayColor(a.avg_dep_delay_min), fillOpacity: focus && !hot ? .35 : .95})
+        .bindTooltip(airportCard(a), {direction: 'top', opacity: 1})
+        .on('click', function(){ setQuery(a.iata); })
+        .addTo(nodeLayer);
+    });
+  });
+}
+
+function drawRoutes(routes){
+  routeLayer.clearLayers(); pathLayer.clearLayers();
+  VOL_MAX = 1; currentRoutes().forEach(function(r){ VOL_MAX = Math.max(VOL_MAX, r.flights); });
+  updateLegend();
+  routes.slice().sort(function(x, y){ return x.flights - y.flights; }).forEach(function(r){
+    var w = 1.2 + 4.5 * Math.sqrt(r.flights / VOL_MAX);
+    var secs = 0.8 + Math.max(0, r.avg_arr_delay_min) / 6;          // more delay -> slower ants
+    antTrail(routeLayer, r.a, r.b, routeColor(r), w, secs, routeCard(r), function(){ selectRoute(r); });
+  });
+}
+
+// shift a whole arc by 360 deg so its centre sits within 180 deg of refLon (keeps a view in one piece)
+function nearLon(pts, refLon){
+  var mid = pts[Math.floor(pts.length / 2)][1], s = Math.round((refLon - mid) / 360) * 360;
+  return s ? pts.map(function(p){ return [p[0], p[1] + s]; }) : pts;
+}
+function arcBounds(routes, refLon){
+  var b = [];
+  routes.forEach(function(r){ var p = arc(r.a, r.b); if (refLon != null) p = nearLon(p, refLon); b.push(p[0], p[Math.floor(p.length / 2)], p[p.length - 1]); });
+  return b;
+}
+
+function drawItinerary(it){
+  routeLayer.clearLayers(); pathLayer.clearLayers();
+  var bounds = [], stops = new Set(), shift = 0;
+  it.leg.forEach(function(l, i){
+    var a = AP[l.o], b = AP[l.d]; if (!a || !b) return;
+    stops.add(l.o); stops.add(l.d);
+    // chain the legs: each leg starts where the previous one ended, even across the date line
+    var pts = arc([a.lat, a.lon], [b.lat, b.lon]).map(function(p){ return [p[0], p[1] + shift]; });
+    shift = pts[pts.length - 1][1] - b.lon;
+    [[a, pts[0]], [b, pts[pts.length - 1]]].forEach(function(s){
+      L.circleMarker(s[1], {radius: 7, color: '#ffffff', weight: 2, fillColor: delayColor(s[0].avg_dep_delay_min), fillOpacity: 1})
+        .bindTooltip(airportCard(s[0]), {direction: 'top', opacity: 1}).addTo(pathLayer);
+      L.tooltip({permanent: true, direction: 'right', offset: [8, 0], className: 'stoplbl'})
+        .setLatLng(s[1]).setContent('<b style="padding:2px 6px;display:block">' + esc(s[0].iata) + '</b>').addTo(pathLayer);
+    });
+    var tip = '<div class="card"><div class="lbl">Leg ' + (i + 1) + ' &middot; ' + esc(l.fn) + '</div>'
+      + '<div class="nm">' + esc(l.o) + ' &rarr; ' + esc(l.d) + '</div><div class="div"></div>'
+      + row('Scheduled dep (UTC)', esc(String(l.dep || '').replace('T', ' ').slice(0, 16)))
+      + row('Status', esc(l.st)) + row('Departure delay', mins(l.dd)) + row('Arrival delay', mins(l.ad))
+      + (l.cx != null ? row('Connection before', num(l.cx) + ' min') : '') + row('Distance', num(l.km) + ' km') + '</div>';
+    L.polyline(pts, {color: '#ffffff', weight: 9, opacity: .18, interactive: false}).addTo(pathLayer);
+    var ant = L.polyline(pts, {color: delayColor(l.ad), weight: 4, opacity: .95, className: 'ant'}).bindTooltip(tip, {sticky: true, direction: 'top', opacity: 1}).addTo(pathLayer);
+    var el = ant.getElement(); if (el) el.style.animationDuration = (0.8 + Math.max(0, l.ad || 0) / 6).toFixed(2) + 's';
+    bounds = bounds.concat(pts);
+  });
+  drawAirports(stops);
+  if (bounds.length) map.fitBounds(bounds, {padding: [70, 70], maxZoom: 5});
+}
+
+// ── left panel ────────────────────────────────────────────────────────────
+function routeItem(r){
+  return '<div class="item" data-k="' + esc(r.key) + '"><div class="hd"><span class="od">' + esc(r.origin) + ' &rarr; ' + esc(r.destination) + '</span>'
+    + '<span style="color:' + routeColor(r) + ';font-weight:700">' + (metric === 'volume' ? num(r.flights) + ' fl' : metric === 'delay' ? mins(r.avg_arr_delay_min) : num(r.on_time_pct, 1) + '%') + '</span></div>'
+    + '<div class="meta">' + esc(r.origin_city) + ' &rarr; ' + esc(r.dest_city) + ' &middot; ' + esc(r.airlines.join(',')) + ' &middot; ' + num(r.flights) + ' flights</div></div>';
+}
+function chain(it){
+  var s = '<div class="chain">';
+  it.leg.forEach(function(l, i){
+    if (i === 0) s += '<span class="node">' + esc(l.o) + '</span>';
+    s += '<span class="lnk"><span>' + esc(l.fn) + '</span><span class="seg" style="background:' + delayColor(l.ad) + '"></span><span>'
+       + (l.st === 'LANDED' ? mins(l.ad) : esc(l.st)) + '</span></span><span class="node">' + esc(l.d) + '</span>';
+  });
+  return s + '</div>';
+}
+function itinItem(it){
+  return '<div class="item" data-it="' + esc(it.itinerary_id) + '"><div class="hd"><span class="od">' + esc(it.itinerary_id) + '</span>'
+    + '<span style="color:' + delayColor(it.final_arr_delay_min) + ';font-weight:700">' + mins(it.final_arr_delay_min) + '</span></div>'
+    + '<div class="meta">' + esc(it.airline_code) + ' &middot; ' + esc(it.trip_date) + ' &middot; ' + it.legs + ' legs &middot; ' + num(it.total_distance_km) + ' km'
+    + (it.min_connection_min != null ? ' &middot; min connection ' + num(it.min_connection_min) + ' min' : '')
+    + (it.is_complete ? '' : ' &middot; <span style="color:#ef6b7b">incomplete (leg quarantined)</span>') + '</div>' + chain(it) + '</div>';
+}
+function renderList(routes, itins, title){
+  var res = document.getElementById('results'), h = '';
+  if (routes.length){
+    h += '<div class="sect">ROUTES &middot; sorted by ' + {ontime: 'lowest on-time %', delay: 'highest delay', volume: 'most flights'}[metric] + '</div>';
+    h += routes.slice().sort(function(x, y){ return badness(y) - badness(x); }).slice(0, 150).map(routeItem).join('');
+  }
+  if (itins && itins.length){
+    h += '<div class="sect">MULTI-LEG ITINERARIES &middot; ' + num(itins.length) + (itins.length > 100 ? ' (latest delayed 100)' : '') + '</div>';
+    h += itins.slice().sort(function(x, y){ return (y.final_arr_delay_min || 0) - (x.final_arr_delay_min || 0); }).slice(0, 100).map(itinItem).join('');
+  }
+  res.innerHTML = h || '<div class="hint" style="padding:30px;text-align:center">Nothing matches ' + esc(title) + '.</div>';
+  res.querySelectorAll('[data-k]').forEach(function(el){ el.onclick = function(){
+    var r = routes.filter(function(x){ return x.key === el.getAttribute('data-k'); })[0]; if (r) selectRoute(r); }; });
+  res.querySelectorAll('[data-it]').forEach(function(el){ el.onclick = function(){ setQuery(el.getAttribute('data-it')); }; });
+}
+
+function selectRoute(r){
+  selectedKey = r.key;
+  document.querySelectorAll('.item').forEach(function(el){ el.classList.toggle('sel', el.getAttribute('data-k') === r.key); });
+  var pts = arc(r.a, r.b);
+  map.fitBounds(pts, {padding: [80, 80], maxZoom: 5});
+  pathLayer.clearLayers();
+  L.polyline(pts, {color: '#ffffff', weight: 12, opacity: .22, interactive: false}).addTo(pathLayer);
+  L.popup({maxWidth: 320}).setLatLng(pts[Math.floor(pts.length / 2)]).setContent(routeCard(r)).openOn(map);
+}
+
+// ── query handling ────────────────────────────────────────────────────────
+function itinsFor(fn){ return D.itineraries.filter(function(it){ return (!airline || it.airline_code === airline) && fn(it); }); }
+function run(){
+  var q = document.getElementById('q').value.trim(), up = q.toUpperCase(), dir = document.getElementById('dir').value;
+  var all = currentRoutes(), sum = document.getElementById('summary');
+  map.closePopup();
+  var m;
+  if (/^IT\d+$/.test(up)){                                      // itinerary
+    var it = D.itineraries.filter(function(x){ return x.itinerary_id === up; })[0];
+    if (!it){ sum.innerHTML = 'Itinerary <b>' + esc(up) + '</b> not found (only multi-leg trips in the latest ' + num(D.itineraries.length) + ' are loaded).'; renderList([], [], up); routeLayer.clearLayers(); return; }
+    sum.innerHTML = '<b>' + esc(it.path) + '</b> &middot; ' + it.legs + ' legs &middot; final arrival ' + mins(it.final_arr_delay_min);
+    document.getElementById('s-shown').textContent = it.legs + ' legs';
+    renderList([], [it], up); drawItinerary(it); return;
+  }
+  if ((m = /^([A-Z]{3})\s*(?:>|-|TO|\s)\s*([A-Z]{3})$/.exec(up))){   // city pair
+    var o = m[1], d = m[2];
+    var rs = all.filter(function(r){ return (r.origin === o && r.destination === d) || (r.origin === d && r.destination === o); });
+    var its = itinsFor(function(it){ return it.leg[0].o === o && it.leg[it.leg.length - 1].d === d; });
+    var used = {}; its.forEach(function(it){ it.leg.forEach(function(l){ used[l.o + '>' + l.d] = 1; }); });
+    var via = all.filter(function(r){ return used[r.key] && rs.indexOf(r) < 0; });
+    sum.innerHTML = '<b>' + o + ' &rarr; ' + d + '</b> &middot; ' + rs.length + ' direct route(s) &middot; ' + its.length + ' connecting itinerar' + (its.length === 1 ? 'y' : 'ies');
+    show(rs.concat(via), its, new Set([o, d]), up); return;
+  }
+  if (q){                                                        // airport code or city
+    var hits = AP[up] ? [AP[up]]                                 // an exact IATA code wins over a city match
+             : D.airports.filter(function(a){ return q.length >= 3 && String(a.city).toUpperCase().indexOf(up) === 0; });
+    var codes = new Set(hits.map(function(a){ return a.iata; }));
+    var rs2 = all.filter(function(r){ return (dir !== 'in' && codes.has(r.origin)) || (dir !== 'out' && codes.has(r.destination)); });
+    var its2 = itinsFor(function(it){ return it.leg.some(function(l){ return codes.has(l.o) || codes.has(l.d); }); });
+    sum.innerHTML = hits.length ? ('<b>' + hits.map(function(a){ return a.iata + ' ' + esc(a.city); }).join(', ') + '</b> &middot; ' + rs2.length + ' routes') : 'No airport matches <b>' + esc(q) + '</b>.';
+    show(rs2, its2, codes, q); return;
+  }
+  sum.innerHTML = 'Whole network &middot; <b>' + all.length + '</b> routes' + (airline ? ' for ' + esc(airline) : '') + '. Hover a trail for stats, click an airport to focus.';
+  show(all, [], null, '');
+  map.setView([22, 15], 2);
+}
+function show(routes, itins, focus, title){
+  document.getElementById('s-shown').textContent = num(routes.length);
+  drawRoutes(routes); drawAirports(focus); renderList(routes, itins, title);
+  if (focus && routes.length){
+    var f = AP[Array.from(focus)[0]];
+    map.fitBounds(arcBounds(routes, f ? f.lon : null), {padding: [40, 40], maxZoom: 5});
+  }
+}
+function setQuery(v){ document.getElementById('q').value = v; run(); }
+
+// ── controls ──────────────────────────────────────────────────────────────
+var deb;
+document.getElementById('q').addEventListener('input', function(){ clearTimeout(deb); deb = setTimeout(run, 250); });
+document.getElementById('dir').onchange = run;
+document.getElementById('airline').onchange = function(e){ airline = e.target.value; run(); };
+document.getElementById('minf').oninput = function(e){ minFlights = +e.target.value; document.getElementById('minv').textContent = minFlights; clearTimeout(deb); deb = setTimeout(run, 150); };
+document.getElementById('zreset').onclick = function(){ setQuery(''); };
+document.querySelectorAll('#metricTog button').forEach(function(b){ b.onclick = function(){
+  metric = b.getAttribute('data-m');
+  document.querySelectorAll('#metricTog button').forEach(function(x){ x.classList.toggle('active', x === b); });
+  run(); }; });
+document.querySelectorAll('#antTog button').forEach(function(b){ b.onclick = function(){
+  document.querySelectorAll('#antTog button').forEach(function(x){ x.classList.toggle('active', x === b); });
+  document.getElementById('map').classList.toggle('paused', b.getAttribute('data-a') === 'off'); }; });
+
+// ── load ──────────────────────────────────────────────────────────────────
+fetch('api/data').then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); }).then(function(x){
+  document.getElementById('loading').style.display = 'none';
+  if (!x.ok || x.j.error){
+    var e = document.getElementById('err'); e.style.display = 'block';
+    e.textContent = 'Could not load the gold tables:\n' + (x.j.error || 'unknown error')
+      + '\n\nCheck: the app has a SQL warehouse resource, and its service principal has USE CATALOG, USE SCHEMA and SELECT on the gold tables.';
+    return;
+  }
+  D = x.j;
+  D.airports.forEach(function(a){ AP[a.iata] = a; });
+  var names = {}; D.routes.forEach(function(r){ names[r.airline_code] = r.airline_name; });
+  var sel = document.getElementById('airline');
+  Object.keys(names).sort().forEach(function(c){ var o = document.createElement('option'); o.value = c; o.textContent = c + ' - ' + names[c]; sel.appendChild(o); });
+  document.getElementById('s-flights').textContent = num(D.meta.flights);
+  document.getElementById('s-routes').textContent = num(D.routes.length);
+  document.getElementById('s-airports').textContent = num(D.airports.length);
+  document.getElementById('sub').innerHTML = esc(D.meta.source) + ' &middot; ' + esc(D.meta.date_from) + ' to ' + esc(D.meta.date_to) + ' &middot; loaded ' + esc(D.meta.generated_utc);
+  run();
+}).catch(function(err){
+  document.getElementById('loading').style.display = 'none';
+  var e = document.getElementById('err'); e.style.display = 'block'; e.textContent = 'Request failed: ' + err;
+});
+</script>
+</body></html>
