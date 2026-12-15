@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Global Routing · Level 3 Drilldown</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<style>
+:root{--bg:#0a0e1a;--panel:#111a2e;--panel2:#0d1424;--line:#1e2b45;--cyan:#4fc3f7;--txt:#c7d3e8;--dim:#6b7a99;
+  --src:#4fc3f7;--dst:#ff6b35;--jpe:#ffc24b;--pr:#d264d8;--jrss:#5ee08a;--site:#5f76a8;--sel:#ffffff}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:13px}
+.mono{font-family:"SFMono-Regular",Consolas,Menlo,monospace}
+/* sticky header: title, filters, jump buttons */
+#top{position:sticky;top:0;z-index:5000;background:linear-gradient(90deg,#0d1b3e,#091225 60%,#0a0e1a);border-bottom:1px solid #1e3a6e}
+.row1{display:flex;align-items:center;gap:18px;padding:9px 18px 6px;flex-wrap:wrap}
+.brand{color:var(--cyan);font-weight:700;letter-spacing:2px;font-size:15px;text-transform:uppercase}
+.brand small{display:block;color:var(--dim);font-size:10px;letter-spacing:1px;font-weight:400;text-transform:none;margin-top:2px}
+.stats{display:flex;gap:18px;margin-left:auto}
+.stat{color:var(--dim);font-size:9px;letter-spacing:1px;text-transform:uppercase}
+.stat b{display:block;color:var(--txt);font-size:16px;font-weight:700;letter-spacing:0}
+.row2{display:flex;align-items:flex-end;gap:10px;padding:4px 18px 10px;flex-wrap:wrap}
+.fld label{display:block;font-size:9px;color:var(--dim);letter-spacing:1px;margin-bottom:3px;text-transform:uppercase}
+.fld select,.fld input{background:#0a1220;border:1px solid var(--line);color:var(--txt);padding:6px 9px;border-radius:6px;font:inherit;font-size:12px;outline:none;min-width:150px}
+.fld input{min-width:210px}
+.fld select:focus,.fld input:focus{border-color:var(--cyan)}
+.btn{background:#0d2136;border:1px solid #2a5a8c;color:#8fd0ff;padding:6px 12px;border-radius:6px;font:inherit;font-size:11px;cursor:pointer;letter-spacing:.5px}
+.btn:hover{background:#1a4a7c;color:#cfe6ff}
+.jump{display:flex;gap:6px;margin-left:auto}
+.jump .btn{background:#f08a1e;border-color:#b85f0a;color:#1a0d00;font-weight:700;padding:7px 14px}
+.jump .btn:hover{background:#ffa64a}
+.seg{display:inline-flex;border:1px solid #2a5a8c;border-radius:6px;overflow:hidden}
+.seg button{background:#0d2136;color:var(--dim);border:none;font:inherit;font-size:10px;padding:7px 11px;cursor:pointer;letter-spacing:1px}
+.seg button.active{background:#1a4a7c;color:#cfe6ff}
+#chips{display:flex;gap:6px;flex-wrap:wrap;padding:0 18px 8px;min-height:0}
+.chip{background:#14304f;border:1px solid #2a5a8c;color:#cfe6ff;border-radius:12px;padding:2px 9px;font-size:11px;cursor:pointer}
+.chip:hover{border-color:#ef6b7b}
+.chip span{color:var(--dim);margin-left:5px}
+/* sections */
+section{margin:14px 18px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden;scroll-margin-top:150px}
+.sh{display:flex;align-items:center;gap:12px;padding:9px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.sh h2{margin:0;font-size:12px;letter-spacing:2px;color:var(--cyan);text-transform:uppercase}
+.sh .sub{color:var(--dim);font-size:11px}
+.sh .right{margin-left:auto;display:flex;gap:6px;align-items:center}
+#geo .body{position:relative;height:60vh;min-height:420px}
+#map{position:absolute;inset:0;background:#0f1420}
+.leaflet-container{background:#0f1420;font:inherit}
+#tree .body{position:relative;height:66vh;min-height:440px;overflow:hidden;cursor:grab}
+#tree svg{display:block}
+.legend{position:absolute;bottom:12px;left:12px;z-index:800;background:rgba(10,14,26,.92);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:10px;pointer-events:none}
+.legend .r{display:flex;align-items:center;gap:7px;margin:2px 0}
+.legend .dot{width:9px;height:9px;border-radius:50%}
+.legend .ring{width:10px;height:10px;border-radius:50%;border:2px solid;box-sizing:border-box}
+.legend .dash{width:22px;border-top:2px dashed var(--pr)}
+.legend .bar{width:120px;height:8px;border-radius:2px;background:linear-gradient(90deg,#2ecc71,#f0a53a,#ef5a6b)}
+.legend .ends{display:flex;justify-content:space-between;width:120px;color:var(--dim);font-size:9px}
+.note{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:900;background:rgba(36,26,13,.95);border:1px solid #5a4a2a;color:#f0c078;border-radius:6px;padding:5px 12px;font-size:11px;display:none}
+.zoomc{position:absolute;top:10px;right:10px;z-index:900;display:flex;flex-direction:column;gap:4px}
+.zoomc button{width:32px;height:32px;background:rgba(13,33,54,.95);border:1px solid #2a5a8c;color:#8fd0ff;font-size:15px;border-radius:6px;cursor:pointer}
+.node text{font-size:8px;fill:var(--txt);font-family:Consolas,Menlo,monospace;pointer-events:none}
+.link{fill:none}
+.link.mesh{stroke-dasharray:7 5}
+.tree-label{font-size:10px;fill:#7ea8d8;font-weight:700;letter-spacing:1px}
+.hl circle{stroke:#fff!important;stroke-width:3px!important}
+.hl-link{stroke:#fff!important;opacity:1!important}
+.dimmed{opacity:.18}
+/* tooltip */
+#tip{position:fixed;display:none;z-index:9000;background:#0d1b2e;border:1px solid #1e3a6e;border-radius:8px;font-size:11px;padding:8px 11px;pointer-events:none;max-width:360px;box-shadow:0 6px 22px rgba(0,0,0,.55)}
+#tip .k{color:var(--dim)} #tip b{color:var(--cyan)}
+.leaflet-tooltip{background:#0d1b2e;color:var(--txt);border:1px solid #1e3a6e;border-radius:7px;font:inherit;font-size:11px}
+/* table */
+.tbar{display:flex;gap:10px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.tbar .sub{color:var(--dim);font-size:11px}
+.tw{overflow:auto;max-height:70vh}
+table{border-collapse:collapse;width:100%;font-size:11.5px}
+th{position:sticky;top:0;background:#0f1a30;color:#8fb3d9;text-align:left;font-weight:600;font-size:10px;letter-spacing:.8px;text-transform:uppercase;padding:7px 9px;border-bottom:1px solid var(--line);cursor:pointer;white-space:nowrap;user-select:none}
+th:hover{color:#cfe6ff}
+th .ar{color:var(--cyan);margin-left:3px}
+td{padding:6px 9px;border-bottom:1px solid #152238;white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:#12203a}
+tbody tr.sel{background:#1a3558;outline:1px solid var(--cyan)}
+.pill{display:inline-block;padding:1px 7px;border-radius:9px;font-size:10px;background:#1c2740;color:#a9c0e3;margin-right:3px}
+.pager{display:flex;gap:6px;align-items:center;margin-left:auto;color:var(--dim);font-size:11px}
+#detail{display:none;padding:10px 14px;border-bottom:1px solid var(--line);background:#0b1730}
+#detail .hd{display:flex;gap:10px;align-items:center;margin-bottom:7px;font-size:12px}
+.chain{display:flex;flex-wrap:wrap;align-items:center;gap:2px;line-height:2}
+.chain .n{background:#0d1424;border:1px solid var(--line);border-radius:4px;padding:1px 6px;font-size:10.5px;font-family:Consolas,Menlo,monospace}
+.chain .l{display:inline-flex;flex-direction:column;align-items:center;margin:0 2px;font-size:8.5px;color:var(--dim)}
+.chain .l i{width:30px;height:2px;border-radius:2px;margin:1px 0;display:block}
+.empty{padding:40px;text-align:center;color:var(--dim)}
+#loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg);z-index:9999;color:var(--cyan);letter-spacing:2px}
+</style></head>
+<body>
+<div id="loading">LOADING FLOWS…</div>
+<div id="top">
+  <div class="row1">
+    <div class="brand" id="title">Global Routing · Level 3 Drilldown<small>Single pane of glass · current 30-min flows · Geo · Logical · Tabular</small></div>
+    <div class="stats">
+      <div class="stat">Flows<b id="s-flows">–</b></div>
+      <div class="stat">Routers<b id="s-routers">–</b></div>
+      <div class="stat">Destinations<b id="s-dests">–</b></div>
+      <div class="stat">Max latency<b id="s-max">–</b></div>
+      <div class="stat">Flows w/ loss<b id="s-loss">–</b></div>
+    </div>
+  </div>
+  <div class="row2">
+    <div class="fld"><label>Region / COCOM</label><select id="f-cocom"><option value="">All regions</option></select></div>
+    <div class="fld"><label>Customer</label><select id="f-cust"><option value="">All customers</option></select></div>
+    <div class="fld"><label>Event ID</label><select id="f-event"><option value="">All (general view)</option></select></div>
+    <div class="fld"><label>IP / Router / CCSD</label><input id="f-q" placeholder="Search…" autocomplete="off"/></div>
+    <button class="btn" id="clear">Clear filters</button>
+    <div class="seg"><button id="m-lat" class="active">LATENCY</button><button id="m-loss">PACKET LOSS</button></div>
+    <div class="jump">
+      <button class="btn" data-go="geo">Geo Map</button>
+      <button class="btn" data-go="tree">Logical View</button>
+      <button class="btn" data-go="table">Complete Flow Table</button>
+    </div>
+  </div>
+  <div id="chips"></div>
+</div>
+
+<section id="geo">
+  <div class="sh"><h2>Geo Map</h2><span class="sub" id="geo-sub"></span>
+    <div class="right"><span class="sub">click a router to filter every view</span></div></div>
+  <div class="body">
+    <div id="map"></div>
+    <div class="note" id="geo-note"></div>
+    <div class="legend">
+      <div class="r"><span class="ring" style="border-color:#4fc3f7"></span>Source endpoint</div>
+      <div class="r"><span class="ring" style="border-color:#ff6b35"></span>Destination endpoint</div>
+      <div class="r"><span class="dot" style="background:#5ee08a"></span>JRSS</div>
+      <div class="r"><span class="dot" style="background:#ffc24b"></span>JPE (DISN backbone)</div>
+      <div class="r"><span class="dot" style="background:#d264d8"></span>P-Router</div>
+      <div class="r"><span class="dot" style="background:#5f76a8"></span>Edge site</div>
+      <div class="r"><span class="dash"></span>P-Router mesh</div>
+      <div class="r" style="margin-top:5px;color:var(--dim)" id="geo-key">CUMULATIVE LATENCY</div>
+      <div class="r"><span class="bar"></span></div><div class="ends"><span>low</span><span>high</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="tree">
+  <div class="sh"><h2>Logical View</h2><span class="sub" id="tree-sub"></span>
+    <div class="right"><span class="sub">drag to pan · wheel to zoom · click a router to filter</span></div></div>
+  <div class="body" id="treeBody">
+    <div class="note" id="tree-note"></div>
+    <div class="zoomc"><button id="tz-in">+</button><button id="tz-out">&minus;</button><button id="tz-fit" title="Fit">&#8635;</button></div>
+    <div class="legend">
+      <div class="r"><span class="ring" style="border-color:#ff6b35"></span>Destination (root, right)</div>
+      <div class="r"><span class="ring" style="border-color:#4fc3f7"></span>Origin (leaf, left)</div>
+      <div class="r"><span class="dot" style="background:#5ee08a"></span>JRSS</div>
+      <div class="r"><span class="dot" style="background:#ffc24b"></span>JPE</div>
+      <div class="r"><span class="dot" style="background:#d264d8"></span>P-Router</div>
+      <div class="r"><span class="dash"></span>Mesh</div>
+    </div>
+  </div>
+</section>
+
+<section id="table">
+  <div class="sh"><h2>Complete Flow Table</h2><span class="sub" id="tbl-sub"></span>
+    <div class="right"><button class="btn" id="csv">Export CSV</button></div></div>
+  <div id="detail"></div>
+  <div class="tbar"><span class="sub">Click a row to trace that flow on the map and the tree. Click again to clear.</span>
+    <div class="pager"><button class="btn" id="pg-prev">&lsaquo;</button><span id="pg-pos"></span><button class="btn" id="pg-next">&rsaquo;</button>
+      <select id="pg-size" class="btn"><option>50</option><option selected>100</option><option>250</option><option>500</option></select></div></div>
+  <div class="tw"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+</section>
+<div id="tip"></div>
+
+<script>
+const TILE_URL = __TILE_URL__;
+const INLINE = __INLINE_DATA__;
+let D, FLOWS, COORDS, LOCS, PR, CUSTL;
+
+// ── shared filter state ─────────────────────────────────────────────────────
+const S = {cocom:'', cust:'', event:'', q:'', router:'', sel:null, metric:'latency',
+           sortKey:'t', sortDir:-1, page:0, size:100};
+let FILTERED = [];
+
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const SRC_C='#4fc3f7', DST_C='#ff6b35', JPE_C='#ffc24b', PR_C='#d264d8', SITE_C='#5f76a8', JRSS_C='#5ee08a';
+const isPR = n => PR.has(n), isJRSS = n => /^UJC/.test(n), isJPE = n => !PR.has(n) && /^U/.test(n);
+const nType = n => isJRSS(n)?'R':(isPR(n)?'P':(isJPE(n)?'J':'S'));
+const nColor = n => ({R:JRSS_C,P:PR_C,J:JPE_C,S:SITE_C})[nType(n)];
+const nLabel = n => ({R:'JRSS',P:'P-Router (mesh)',J:'JPE (DISN backbone)',S:'Edge site'})[nType(n)];
+const custName = c => CUSTL[c] ? (CUSTL[c]+' ('+c+')') : c;
+const mv = h => S.metric==='loss' ? h[5] : h[4];          // cumulative toward destination
+const lossFmt = v => v==null?'N/A':(Number.isInteger(v)?String(v):v.toFixed(v<1?3:1));
+let SCALE = 5;
+function color(v){
+  if(v==null) return '#55627e';
+  const t=Math.max(0,Math.min(1,v/SCALE)), a=[46,204,113], b=[240,165,58], c=[239,90,107];
+  const m=(x,y,u)=>x.map((_,i)=>Math.round(x[i]+(y[i]-x[i])*u));
+  const r=t<.5?m(a,b,t/.5):m(b,c,(t-.5)/.5);
+  return 'rgb('+r.join(',')+')';
+}
+const tip = document.getElementById('tip');
+function showTip(e,html){ tip.innerHTML=html; tip.style.display='block'; moveTip(e); }
+function moveTip(e){ tip.style.left=Math.min(e.clientX+14, innerWidth-370)+'px'; tip.style.top=(e.clientY+12)+'px'; }
+function hideTip(){ tip.style.display='none'; }
+
+// ── filtering ───────────────────────────────────────────────────────────────
+function matchQ(f,Q,up){
+  if(f.si.includes(Q)||f.di.includes(Q)||f.id===Q) return true;
+  for(const h of f.h){ if(h[0].toUpperCase().includes(up)) return true; if(h[1] && h[1].toUpperCase()===up) return true; }
+  return false;
+}
+function applyFilters(){
+  const Q=S.q.trim(), up=Q.toUpperCase();
+  FILTERED = FLOWS.filter(f=>{
+    if(S.cocom && f.sc!==S.cocom && f.dc!==S.cocom) return false;
+    if(S.cust && !f.cu.includes(S.cust)) return false;
+    if(S.event && !f.ev.includes(S.event)) return false;
+    if(S.router && !f.h.some(h=>h[0]===S.router)) return false;
+    if(Q && !matchQ(f,Q,up)) return false;
+    return true;
+  });
+  if(S.sel && !FILTERED.includes(S.sel)) S.sel=null;
+  S.page=0;
+  setScale(); renderStats(); renderChips(); renderMap(); renderTree(); renderTable(); renderDetail();
+}
+function setScale(){
+  let mx=0; for(const f of FILTERED) { const v=mv(f.h[0]); if(v!=null) mx=Math.max(mx,v); }
+  SCALE=Math.max(mx, S.metric==='loss'?0.001:5);
+}
+function renderStats(){
+  const routers=new Set(), dests=new Set(); let mx=0, wl=0;
+  FILTERED.forEach(f=>{ f.h.forEach(h=>routers.add(h[0])); dests.add(f.d); mx=Math.max(mx,f.t); if(f.tpl) wl++; });
+  const fmt=n=>n.toLocaleString();
+  document.getElementById('s-flows').textContent = FILTERED.length===FLOWS.length ? fmt(FLOWS.length) : fmt(FILTERED.length)+' / '+fmt(FLOWS.length);
+  document.getElementById('s-routers').textContent=fmt(routers.size);
+  document.getElementById('s-dests').textContent=fmt(dests.size);
+  document.getElementById('s-max').textContent=mx.toFixed(2)+' ms';
+  document.getElementById('s-loss').textContent=fmt(wl);
+}
+function renderChips(){
+  const c=[];
+  if(S.cocom) c.push(['cocom','Region',S.cocom]);
+  if(S.cust) c.push(['cust','Customer',custName(S.cust)]);
+  if(S.event) c.push(['event','Event',S.event]);
+  if(S.router) c.push(['router','Router',S.router]);
+  if(S.q.trim()) c.push(['q','Search',S.q.trim()]);
+  document.getElementById('chips').innerHTML = c.map(([k,l,v])=>'<span class="chip" data-k="'+k+'">'+l+': <b>'+esc(v)+'</b><span>&times;</span></span>').join('');
+}
+document.getElementById('chips').addEventListener('click',e=>{
+  const ch=e.target.closest('.chip'); if(!ch) return; const k=ch.dataset.k;
+  S[k]=''; syncInputs(); applyFilters();
+});
+function syncInputs(){
+  document.getElementById('f-cocom').value=S.cocom; document.getElementById('f-cust').value=S.cust;
+  document.getElementById('f-event').value=S.event; document.getElementById('f-q').value=S.q;
+}
+function setRouter(n){ S.router = (S.router===n) ? '' : n; S.sel=null; applyFilters(); }
+
+// ── GEO MAP ─────────────────────────────────────────────────────────────────
+let map, netLayer, selLayer;
+function initMap(){
+  map=L.map('map',{zoomControl:true,preferCanvas:true,worldCopyJump:true}).setView([30,-40],2);
+  if(TILE_URL) L.tileLayer(TILE_URL,{subdomains:'abcd',maxZoom:19,attribution:'&copy; OpenStreetMap &copy; CARTO'}).addTo(map);
+  netLayer=L.layerGroup().addTo(map); selLayer=L.layerGroup().addTo(map);
+}
+function renderMap(){
+  netLayer.clearLayers();
+  const note=document.getElementById('geo-note');
+  const seg=new Map(), nodes=new Map(); let unplaced=0;
+  for(const f of FILTERED){
+    f.h.forEach((h,i)=>{
+      const n=h[0]; if(!COORDS[n]){ unplaced++; return; }
+      const o=nodes.get(n)||{src:false,dst:false,count:0}; o.count++;
+      if(i===0) o.src=true; if(i===f.h.length-1) o.dst=true; nodes.set(n,o);
+    });
+    for(let i=0;i<f.h.length-1;i++){
+      const a=f.h[i][0], b=f.h[i+1][0], ca=COORDS[a], cb=COORDS[b];
+      if(!ca||!cb||(ca[0]===cb[0]&&ca[1]===cb[1])) continue;
+      const k=a<b?a+'|'+b:b+'|'+a, v=mv(f.h[i]);
+      const s=seg.get(k)||{ca,cb,a,b,n:0,v:null,mesh:f.h[i+1][3],ccsd:f.h[i+1][1],ms:f.h[i+1][2]};
+      s.n++; if(v!=null&&(s.v==null||v>s.v)) s.v=v; seg.set(k,s);
+    }
+  }
+  const few = FILTERED.length<=300;
+  for(const s of seg.values()){
+    const w = few ? Math.min(1.8+Math.log2(s.n+1),6) : Math.min(.8+Math.log2(s.n+1)*.5,3.5);
+    L.polyline([s.ca,s.cb],{color:color(s.v),weight:w,opacity:few?.9:.55,dashArray:s.mesh?'6,6':null})
+      .bindTooltip('<b>'+esc(s.a)+'</b> &harr; <b>'+esc(s.b)+'</b><br><span class="k">CCSD</span> '+esc(s.mesh?'UJP_MESH':(s.ccsd||'N/A'))
+        +'<br><span class="k">Link</span> '+(s.ms!=null?s.ms.toFixed(3)+' ms':'not measured')+'<br><span class="k">Flows</span> '+s.n,{sticky:true})
+      .addTo(netLayer);
+  }
+  const order={S:0,R:1,J:2,P:3};
+  [...nodes.entries()].sort((a,b)=>order[nType(a[0])]-order[nType(b[0])]).forEach(([n,o])=>{
+    const c=COORDS[n], t=nType(n), end=(o.src||o.dst)&&t==='S';
+    const opts = end&&few
+      ? {radius:6,color:o.dst?DST_C:SRC_C,weight:2.5,fillColor:'#0a0e1a',fillOpacity:.6}
+      : {radius:t==='S'?3:4.2,color:n===S.router?'#fff':'#0a0e1a',weight:n===S.router?2.5:.7,fillColor:nColor(n),fillOpacity:.95};
+    if(n===S.router){ opts.color='#fff'; opts.weight=3; opts.radius+=2; }
+    L.circleMarker(c,opts)
+      .bindTooltip('<b>'+esc(n)+'</b><br>'+nLabel(n)+(LOCS[n]?'<br>'+esc(LOCS[n]):'')+'<br><span class="k">flows</span> '+o.count
+        +'<br><span class="k">click to '+(n===S.router?'clear':'filter')+'</span>',{sticky:true,direction:'top'})
+      .on('click',()=>setRouter(n)).addTo(netLayer);
+  });
+  document.getElementById('geo-sub').textContent = seg.size+' links · '+nodes.size+' routers placed';
+  const msgs=[];
+  if(!Object.keys(COORDS).length) msgs.push('No router coordinates loaded (set COORDS_TABLE).');
+  else if(unplaced && FILTERED.length) msgs.push('Some routers have no coordinates and are not drawn.');
+  if(!TILE_URL) msgs.push('No basemap tiles configured (TILE_URL / CARTO_API_KEY).');
+  note.textContent=msgs.join(' '); note.style.display=msgs.length?'block':'none';
+  drawSelOnMap();
+  if(!S.sel){
+    const pts=[...nodes.keys()].map(n=>COORDS[n]);
+    if(pts.length && FILTERED.length<FLOWS.length) map.fitBounds(pts,{padding:[30,30],maxZoom:7});
+    else if(pts.length) map.fitBounds(pts,{padding:[20,20],maxZoom:4});
+  }
+}
+function drawSelOnMap(){
+  selLayer.clearLayers(); const f=S.sel; if(!f) return;
+  const pts=f.h.map(h=>COORDS[h[0]]).filter(Boolean);
+  if(pts.length<2) return;
+  L.polyline(pts,{color:'#fff',weight:8,opacity:.35}).addTo(selLayer);
+  L.polyline(pts,{color:'#fff',weight:3,opacity:1,dashArray:'1,0'}).addTo(selLayer);
+  const a=COORDS[f.h[0][0]], b=COORDS[f.h[f.h.length-1][0]];
+  if(a) L.circleMarker(a,{radius:9,color:SRC_C,weight:3,fillOpacity:0}).bindTooltip('Source: '+esc(f.s)).addTo(selLayer);
+  if(b) L.circleMarker(b,{radius:9,color:DST_C,weight:3,fillOpacity:0}).bindTooltip('Destination: '+esc(f.d)).addTo(selLayer);
+  map.fitBounds(pts,{padding:[60,60],maxZoom:8});
+}
+
+// ── LOGICAL VIEW (destination-rooted forest, same model as the hop tree app) ─
+const HOP_W=150, LEAF_H=20, TREE_GAP=46, MAX_TREES=80;
+let tSvg, tG, tZoom, TREE_BOX={w:0,h:0}, NODE_POS=new Map();
+function buildForest(flows){
+  const byDest={}; flows.forEach(f=>(byDest[f.d]=byDest[f.d]||[]).push(f));
+  const mk=(name,depth,lm,cc,mesh,loss)=>({name,children:{},depth,link_ms:lm,ccsd:cc||'',is_mesh:!!mesh,loss,count:0,is_leaf:false});
+  function fin(n,cum,cl,hl){ n.cum=Math.round(((cum||0)+(n.link_ms||0))*1000)/1000;
+    const has=hl||(n.loss!=null), run=(cl||0)+(n.loss||0); n.cumLoss=has?Math.round(run*1e6)/1e6:null;
+    n.children=Object.values(n.children).map(c=>fin(c,n.cum,run,has)).sort((a,b)=>b.count-a.count); return n; }
+  const leaves=n=>n.children.length?n.children.reduce((s,c)=>s+leaves(c),0):1;
+  const trees=[];
+  for(const d in byDest){
+    const root=mk(d,0,null,'',false,null);
+    byDest[d].forEach(f=>{
+      const rev=f.h.slice().reverse(); if(rev[0][0]!==d) return;
+      let cur=root; cur.count++;
+      for(let i=1;i<rev.length;i++){ const p=rev[i-1], k=rev[i][0];
+        if(!cur.children[k]) cur.children[k]=mk(k,i,p[2],p[1],p[3],p[6]);
+        cur=cur.children[k]; cur.count++; }
+      cur.is_leaf=true;
+    });
+    fin(root,0,0,false); root._leaves=leaves(root); trees.push(root);
+  }
+  return trees.sort((a,b)=>b._leaves-a._leaves);
+}
+function initTree(){
+  const body=document.getElementById('treeBody');
+  tSvg=d3.select(body).append('svg').attr('width','100%').attr('height','100%');
+  tG=tSvg.append('g');
+  tZoom=d3.zoom().scaleExtent([.05,4]).on('zoom',e=>tG.attr('transform',e.transform));
+  tSvg.call(tZoom).on('dblclick.zoom',null);
+  document.getElementById('tz-in').onclick=()=>tSvg.transition().call(tZoom.scaleBy,1.3);
+  document.getElementById('tz-out').onclick=()=>tSvg.transition().call(tZoom.scaleBy,1/1.3);
+  document.getElementById('tz-fit').onclick=()=>fitTree();
+}
+function fitTree(box){
+  const body=document.getElementById('treeBody'), W=body.clientWidth, H=body.clientHeight;
+  const b=box||{x:-40,y:-30,w:TREE_BOX.w+120,h:Math.min(TREE_BOX.h+60,H*3)};
+  const k=Math.min(2, Math.max(.05, Math.min(W/b.w, H/b.h)));
+  const t=d3.zoomIdentity.translate((W-b.w*k)/2-b.x*k, box?((H-b.h*k)/2-b.y*k):(10-b.y*k)).scale(k);
+  tSvg.transition().duration(450).call(tZoom.transform,t);
+}
+function renderTree(){
+  tG.selectAll('*').remove(); NODE_POS=new Map();
+  const note=document.getElementById('tree-note');
+  let trees=buildForest(FILTERED); const total=trees.length;
+  if(S.sel){ const i=trees.findIndex(t=>t.name===S.sel.d); if(i>=MAX_TREES){ const [t]=trees.splice(i,1); trees.unshift(t); } }
+  trees=trees.slice(0,MAX_TREES);
+  note.textContent = total>MAX_TREES ? ('Showing the '+MAX_TREES+' largest of '+total+' destination trees. Narrow the filters to see the rest.') : '';
+  note.style.display = total>MAX_TREES ? 'block':'none';
+  if(!trees.length){ tG.append('text').attr('x',40).attr('y',60).attr('fill','#6b7a99').text('No flows match the current filters.');
+    document.getElementById('tree-sub').textContent=''; return; }
+  const link=d3.linkHorizontal().x(d=>d.x).y(d=>d.y);
+  let yOff=0, maxW=0, origins=0, maxDepth=0;
+  trees.forEach(t=>{
+    const root=d3.hierarchy(t,d=>d.children);
+    d3.tree().nodeSize([LEAF_H,HOP_W]).separation((a,b)=>a.parent===b.parent?1:1.3)(root);
+    root.each(d=>{const x=d.x; d.x=d.y; d.y=x;});
+    const mx=d3.max(root.descendants(),d=>d.x); root.each(d=>{d.x=mx-d.x;});
+    const ys=root.descendants().map(d=>d.y), minY=d3.min(ys), maxY=d3.max(ys);
+    maxW=Math.max(maxW,mx); origins+=root.leaves().length; maxDepth=Math.max(maxDepth,root.height);
+    const off=yOff-minY; yOff+=(maxY-minY)+TREE_GAP;
+    const g=tG.append('g').attr('transform','translate(0,'+off+')').attr('data-dest',t.name);
+    root.each(d=>{ d.key=d.ancestors().map(a=>a.data.name).reverse().join('>'); NODE_POS.set(d.key,{x:d.x,y:d.y+off}); });
+    g.selectAll('path.link').data(root.links()).enter().append('path')
+      .attr('class',d=>'link'+(d.target.data.is_mesh?' mesh':'')).attr('d',link)
+      .attr('data-k',d=>d.target.key)
+      .attr('stroke',d=>color(S.metric==='loss'?d.target.data.cumLoss:d.target.data.cum))
+      .attr('stroke-width',d=>Math.min(1+Math.log2(d.target.data.count+1),7)).attr('opacity',.8)
+      .on('mouseenter',(e,d)=>{ const t=d.target.data;
+        showTip(e,'<b>'+esc(t.name)+'</b> &rarr; <b>'+esc(d.source.data.name)+'</b><br><span class="k">CCSD</span> '+esc(t.is_mesh?'UJP_MESH':(t.ccsd||'N/A'))
+          +'<br><span class="k">'+(S.metric==='loss'?'Loss':'Link latency')+'</span> '+(S.metric==='loss'?lossFmt(t.loss):(t.link_ms!=null?t.link_ms.toFixed(3)+' ms':'not measured'))
+          +'<br><span class="k">Flows</span> '+t.count); })
+      .on('mousemove',moveTip).on('mouseleave',hideTip);
+    g.append('text').attr('class','tree-label').attr('x',root.x+12).attr('y',root.y+4).text(t.name);
+    const node=g.selectAll('g.node').data(root.descendants()).enter().append('g')
+      .attr('class','node').attr('data-k',d=>d.key).attr('transform',d=>'translate('+d.x+','+d.y+')')
+      .style('cursor','pointer')
+      .on('click',(e,d)=>{ e.stopPropagation(); setRouter(d.data.name); })
+      .on('mouseenter',(e,d)=>{ const n=d.data, cum=S.metric==='loss'?lossFmt(n.cumLoss):(n.cum.toFixed(2)+' ms');
+        showTip(e,'<b>'+esc(n.name)+'</b><br>'+(d.depth===0?'Destination (root)':(n.is_leaf&&!d.children?'Origin':nLabel(n.name)))
+          +(LOCS[n.name]?'<br>'+esc(LOCS[n.name]):'')+(d.depth?'<br><span class="k">Hops to destination</span> '+d.depth+'<br><span class="k">Cumulative</span> '+cum:'')
+          +'<br><span class="k">Flows</span> '+n.count+'<br><span class="k">click to '+(n.name===S.router?'clear':'filter')+'</span>'); })
+      .on('mousemove',moveTip).on('mouseleave',hideTip);
+    node.append('circle')
+      .attr('r',d=>d.depth===0?7:(!d.children?5:Math.min(3+Math.log2(d.data.count+1),7)))
+      .attr('fill',d=>(d.depth===0||!d.children)?'#0a0e1a':nColor(d.data.name))
+      .attr('stroke',d=>d.depth===0?DST_C:(!d.children?SRC_C:nColor(d.data.name)))
+      .attr('stroke-width',d=>d.data.name===S.router?3.5:((d.depth===0||!d.children)?2.4:1))
+      .each(function(d){ if(d.data.name===S.router) d3.select(this).attr('stroke','#fff'); });
+    node.append('text').attr('dy','-0.7em').attr('x',d=>d.children?-6:6).attr('text-anchor',d=>d.children?'end':'start')
+      .attr('opacity',d=>(!d.children||d.depth===0)?1:.75).text(d=>d.data.name);
+  });
+  TREE_BOX={w:maxW,h:yOff};
+  document.getElementById('tree-sub').textContent=trees.length+' destination trees · '+origins+' origins · max '+maxDepth+' hops';
+  if(S.sel) highlightTree(); else fitTree();
+}
+function highlightTree(){
+  const f=S.sel; if(!f) return;
+  const rev=f.h.slice().reverse().map(h=>h[0]); const keys=new Set();
+  for(let i=1;i<=rev.length;i++) keys.add(rev.slice(0,i).join('>'));
+  tG.selectAll('g.node').classed('hl',function(){return keys.has(this.getAttribute('data-k'));})
+    .classed('dimmed',function(){return !keys.has(this.getAttribute('data-k'));});
+  tG.selectAll('path.link').classed('hl-link',function(){return keys.has(this.getAttribute('data-k'));})
+    .classed('dimmed',function(){return !keys.has(this.getAttribute('data-k'));});
+  const pts=[...keys].map(k=>NODE_POS.get(k)).filter(Boolean);
+  if(pts.length){ const xs=pts.map(p=>p.x), ys=pts.map(p=>p.y);
+    const x0=d3.min(xs)-120, x1=d3.max(xs)+160, y0=d3.min(ys)-80, y1=d3.max(ys)+80;
+    fitTree({x:x0,y:y0,w:x1-x0,h:y1-y0}); }
+}
+
+// ── COMPLETE FLOW TABLE ─────────────────────────────────────────────────────
+const COLS=[
+  {k:'id',  l:'Flow ID',   v:f=>f.id, cls:'mono'},
+  {k:'si',  l:'Source IP', v:f=>f.si, cls:'mono'},
+  {k:'s',   l:'Source',    v:f=>f.s},
+  {k:'di',  l:'Dest IP',   v:f=>f.di, cls:'mono'},
+  {k:'d',   l:'Destination', v:f=>f.d},
+  {k:'n',   l:'Hops',      v:f=>f.h.length-1, num:true},
+  {k:'t',   l:'Latency ms',v:f=>f.t, num:true, fmt:v=>v.toFixed(3)},
+  {k:'tpl', l:'Pkt loss',  v:f=>f.tpl, num:true, fmt:v=>lossFmt(v)},
+  {k:'sc',  l:'Src COCOM', v:f=>f.sc},
+  {k:'dc',  l:'Dst COCOM', v:f=>f.dc},
+  {k:'cu',  l:'Customer',  v:f=>f.cu.join(', '), html:f=>f.cu.map(c=>'<span class="pill">'+esc(custName(c))+'</span>').join('')},
+  {k:'ev',  l:'Event ID',  v:f=>f.ev.join(', '), html:f=>f.ev.slice(0,3).map(c=>'<span class="pill">'+esc(c)+'</span>').join('')+(f.ev.length>3?' +'+(f.ev.length-3):'')},
+  {k:'ls',  l:'Last seen', v:f=>f.ls, cls:'mono'},
+  {k:'p',   l:'Flow path', v:f=>f.h.map(h=>h[0]).join(' → ')},
+];
+function renderTable(){
+  const col=COLS.find(c=>c.k===S.sortKey)||COLS[6];
+  const rows=FILTERED.slice().sort((a,b)=>{ let x=col.v(a), y=col.v(b);
+    if(x==null) return 1; if(y==null) return -1;
+    return (typeof x==='number' ? x-y : String(x).localeCompare(String(y)))*S.sortDir; });
+  const pages=Math.max(1,Math.ceil(rows.length/S.size)); S.page=Math.min(S.page,pages-1);
+  const page=rows.slice(S.page*S.size,(S.page+1)*S.size);
+  document.getElementById('thead').innerHTML='<tr>'+COLS.filter(c=>D.has_events||c.k!=='ev')
+    .map(c=>'<th data-k="'+c.k+'">'+c.l+(S.sortKey===c.k?'<span class="ar">'+(S.sortDir<0?'▼':'▲')+'</span>':'')+'</th>').join('')+'</tr>';
+  document.getElementById('tbody').innerHTML = page.length ? page.map(f=>{
+    const i=FLOWS.indexOf(f);
+    return '<tr data-i="'+i+'"'+(f===S.sel?' class="sel"':'')+'>'+COLS.filter(c=>D.has_events||c.k!=='ev').map(c=>{
+      if(c.html) return '<td>'+c.html(f)+'</td>';
+      let v=c.v(f); const shown = v==null?'N/A':(c.fmt?c.fmt(v):v);
+      const st = (c.k==='t') ? ' style="color:'+color(S.metric==='latency'?mv(f.h[0]):null)+'"' : '';
+      return '<td class="'+(c.num?'num ':'')+(c.cls||'')+'"'+st+' title="'+esc(shown)+'">'+esc(shown)+'</td>';
+    }).join('')+'</tr>'; }).join('')
+    : '<tr><td colspan="14" class="empty">No flows match the current filters.</td></tr>';
+  document.getElementById('pg-pos').textContent=(rows.length?(S.page*S.size+1)+'–'+Math.min(rows.length,(S.page+1)*S.size):0)+' of '+rows.length.toLocaleString();
+  document.getElementById('tbl-sub').textContent=FILTERED.length.toLocaleString()+' flows (raw rows from the current 30-min view, de-duplicated by source IP + dest IP + path)';
+}
+document.getElementById('thead').addEventListener('click',e=>{
+  const th=e.target.closest('th'); if(!th) return; const k=th.dataset.k;
+  if(S.sortKey===k) S.sortDir*=-1; else { S.sortKey=k; S.sortDir=(k==='t'||k==='tpl'||k==='n')?-1:1; }
+  renderTable();
+});
+document.getElementById('tbody').addEventListener('click',e=>{
+  const tr=e.target.closest('tr[data-i]'); if(!tr) return;
+  const f=FLOWS[+tr.dataset.i]; S.sel = (S.sel===f) ? null : f;
+  renderTable(); renderDetail(); drawSelOnMap();
+  if(S.sel){ renderTree(); } else { tG.selectAll('.hl,.hl-link,.dimmed').classed('hl',false).classed('hl-link',false).classed('dimmed',false); fitTree(); renderMap(); }
+});
+document.getElementById('pg-prev').onclick=()=>{ if(S.page>0){S.page--; renderTable();} };
+document.getElementById('pg-next').onclick=()=>{ S.page++; renderTable(); };
+document.getElementById('pg-size').onchange=e=>{ S.size=+e.target.value; S.page=0; renderTable(); };
+function renderDetail(){
+  const el=document.getElementById('detail'), f=S.sel;
+  if(!f){ el.style.display='none'; return; }
+  let ch='<div class="chain">';
+  f.h.forEach((h,i)=>{ ch+='<span class="n" style="border-color:'+(i===0?SRC_C:(i===f.h.length-1?DST_C:nColor(h[0])))+'">'+esc(h[0])+'</span>';
+    if(i<f.h.length-1){ const nx=f.h[i+1]; const val=S.metric==='loss'?lossFmt(nx[6]):(nx[2]!=null?nx[2].toFixed(2)+'ms':'');
+      ch+='<span class="l"><span>'+esc(nx[3]?'UJP_MESH':nx[1])+'</span><i style="background:'+color(mv(f.h[i]))+'"></i><span>'+val+'</span></span>'; } });
+  ch+='</div>';
+  el.innerHTML='<div class="hd"><b style="color:var(--cyan)">Selected flow</b><span class="mono" style="color:var(--dim)">'+esc(f.id)+'</span>'
+    +'<span>'+esc(f.si)+' '+esc(f.s)+' &rarr; '+esc(f.di)+' '+esc(f.d)+'</span>'
+    +'<span style="margin-left:auto">Total '+f.t.toFixed(3)+' ms · loss '+lossFmt(f.tpl)+'</span>'
+    +'<button class="btn" id="sel-clear">Clear</button></div>'+ch;
+  el.style.display='block';
+  document.getElementById('sel-clear').onclick=()=>{ S.sel=null; renderTable(); renderDetail(); renderMap(); renderTree(); };
+}
+document.getElementById('csv').onclick=()=>{
+  const hdr=['Flow_ID','Source_IP','Source','Dest_IP','Destination','Hops','Total_Latency_ms','Total_Packet_Loss','Src_COCOM','Dst_COCOM','Customer','Event_ID','last_seen','Flow_Path_Routers'];
+  const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  const lines=[hdr.join(',')].concat(FILTERED.map(f=>[f.id,f.si,f.s,f.di,f.d,f.h.length-1,f.t,f.tpl,f.sc,f.dc,f.cu.join(' '),f.ev.join(' '),f.ls,f.h.map(h=>h[0]).join(' > ')].map(q).join(',')));
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'}));
+  a.download='global_routing_l3_flows.csv'; a.click();
+};
+
+// ── wiring ──────────────────────────────────────────────────────────────────
+function fillSelect(id, values, label){
+  const sel=document.getElementById(id);
+  values.forEach(([v,n])=>{ const o=document.createElement('option'); o.value=v; o.textContent=label(v,n); sel.appendChild(o); });
+}
+function boot(data){
+  D=data; FLOWS=D.flows; COORDS=D.coords||{}; LOCS=D.locs||{}; PR=new Set(D.prouters||[]); CUSTL=D.customers||{};
+  document.getElementById('loading').style.display='none';
+  const cnt=(arr)=>{ const m={}; arr.forEach(x=>m[x]=(m[x]||0)+1); return Object.entries(m).sort((a,b)=>b[1]-a[1]); };
+  fillSelect('f-cocom', cnt(FLOWS.flatMap(f=>[...new Set([f.sc,f.dc])])), (v,n)=>v+'  ('+n+')');
+  fillSelect('f-cust',  cnt(FLOWS.flatMap(f=>f.cu)).sort((a,b)=>custName(a[0]).localeCompare(custName(b[0]))), (v,n)=>custName(v)+'  ('+n+')');
+  const ev=cnt(FLOWS.flatMap(f=>f.ev));
+  fillSelect('f-event', ev, (v,n)=>v+(D.events[v]?' · '+D.events[v]:'')+'  ('+n+')');
+  if(!D.has_events){ const s=document.getElementById('f-event'); s.disabled=true; s.title='No EVENT_TABLE configured'; s.options[0].textContent='No event source configured'; }
+  [['f-cocom','cocom'],['f-cust','cust'],['f-event','event']].forEach(([id,k])=>
+    document.getElementById(id).addEventListener('change',e=>{ S[k]=e.target.value; S.sel=null; applyFilters(); }));
+  let deb; document.getElementById('f-q').addEventListener('input',e=>{ clearTimeout(deb); deb=setTimeout(()=>{ S.q=e.target.value; S.sel=null; applyFilters(); },250); });
+  document.getElementById('clear').onclick=()=>{ Object.assign(S,{cocom:'',cust:'',event:'',q:'',router:'',sel:null}); syncInputs(); applyFilters(); };
+  const setM=m=>{ S.metric=m; document.getElementById('m-lat').classList.toggle('active',m==='latency');
+    document.getElementById('m-loss').classList.toggle('active',m==='loss');
+    document.getElementById('geo-key').textContent=m==='loss'?'CUMULATIVE PACKET LOSS':'CUMULATIVE LATENCY';
+    setScale(); renderMap(); renderTree(); renderTable(); renderDetail(); };
+  document.getElementById('m-lat').onclick=()=>setM('latency');
+  document.getElementById('m-loss').onclick=()=>setM('loss');
+  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>document.getElementById(b.dataset.go).scrollIntoView({behavior:'smooth'}));
+  if(D.title) document.getElementById('title').firstChild.textContent=D.title;
+  initMap(); initTree(); applyFilters();
+}
+if(INLINE) boot(INLINE);
+else fetch('api/data').then(r=>{ if(!r.ok) return r.text().then(t=>{throw new Error(t)}); return r.json(); })
+  .then(boot).catch(e=>{ const l=document.getElementById('loading'); l.style.whiteSpace='pre-wrap'; l.style.color='#ef6b7b';
+    l.style.fontFamily='monospace'; l.style.fontSize='11px'; l.style.padding='30px'; l.textContent='DATA LOAD ERROR\n\n'+e.message; });
+</script>
+</body></html>

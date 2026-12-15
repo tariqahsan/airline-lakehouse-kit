@@ -1,0 +1,34 @@
+command: ["python", "app.py"]
+env:
+  # Flows (LIVE) - same sliding 30-min view the hop tree and flow explorer read.
+  - name: SOURCE_TABLE
+    value: "databricks_catalog_prod_oe1.global_routing.current_flows_30min"
+  # Router lat/long for the Geo Map. Use the same table the flow explorer app uses.
+  - name: COORDS_TABLE
+    value: "databricks_catalog_prod_oe1.global_routing.dim_router_coords"
+  # Optional: router location names (Source_Router/DISN_GeoLoc, Destination_Router/CUS_GeoLoc).
+  - name: META_TABLE
+    value: ""
+  # Optional: Event ID filter. Flows are tagged with an event when one of the event
+  # row's router / CCSD / circuit / IP / site values appears on the flow.
+  - name: EVENT_TABLE
+    value: ""                       # e.g. databricks_catalog_prod_oe1.dco.pl_gold_event_filter
+  - name: EVENT_ID_COL
+    value: ""                       # blank = auto-detect (event_id / eventid / ...)
+  - name: EVENT_WHERE
+    value: ""                       # optional SQL predicate, e.g. event_time >= current_timestamp() - INTERVAL 24 HOURS
+  - name: EVENT_MAX_ROWS
+    value: "20000"
+  # Optional overrides: <router|site>,<cocom>  and  <code|site>,<customer name>
+  - name: COCOM_MAP_TABLE
+    value: ""
+  - name: CUSTOMER_MAP_TABLE
+    value: ""
+  # Basemap. Leave blank for no tiles, or set the same CARTO key the CX app uses
+  # (better: reference an app secret resource with valueFrom instead of a literal).
+  - name: CARTO_API_KEY
+    value: ""
+  - name: CACHE_TTL_SECONDS
+    value: "60"
+  - name: DATABRICKS_HTTP_PATH
+    value: "/sql/1.0/warehouses/c6d187f1e5456125"
