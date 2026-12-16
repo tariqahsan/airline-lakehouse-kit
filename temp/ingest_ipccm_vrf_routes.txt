@@ -423,6 +423,15 @@ def _members(path):
             yield from from_tar(tf, "")
 
 LOCAL_TMP = os.environ.get("IPCCM_LOCAL_TMP", "/tmp/ipccm_landing")
+# Load only some files in the volume, e.g. IPCCM_ONLY_FILES=show-commands_20260725.tar
+# Comma-separated; * wildcards allowed (show-commands_202607*). Empty = every file.
+ONLY_FILES = [x.strip() for x in os.environ.get("IPCCM_ONLY_FILES", "").split(",") if x.strip()]
+
+def _wanted(rel):
+    """True when the file is selected by IPCCM_ONLY_FILES (or no selection is set)."""
+    import fnmatch
+    return not ONLY_FILES or any(fnmatch.fnmatch(os.path.basename(rel), pat) or fnmatch.fnmatch(rel, pat)
+                                 for pat in ONLY_FILES)
 _SKIP_DOWNLOAD = set()      # archives already loaded: listed but not downloaded
 
 def _fuse_files(landing):
@@ -458,12 +467,16 @@ def _api_files(landing):
 
 def _landing_files(landing):
     """Yield (relative_name, local_path, delete_after): mount first, else Files API download to /tmp."""
+    if ONLY_FILES:
+        print(f"IPCCM_ONLY_FILES={','.join(ONLY_FILES)}: other files in the volume are ignored")
     files = _fuse_files(landing)
     if files is not None:
         for rel, p in files:
-            yield rel, p, False
+            if _wanted(rel):
+                yield rel, p, False
         return
     w, files = _api_files(landing)
+    files = [(rel, remote) for rel, remote in files if _wanted(rel)]
     print(f"Files API: {len(files)} file(s) in {landing}")
     os.makedirs(LOCAL_TMP, exist_ok=True)
     for rel, remote in files:
