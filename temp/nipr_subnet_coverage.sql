@@ -92,6 +92,31 @@ SELECT COUNT(*)                                                    AS dodnet_nip
        SUM(subnets)                                                AS total_subnets
 FROM f;
 
+-- @name C1b_coverage_by_vendor
+-- Same funnel split by router vendor. Vendor comes from the capture format when the router
+-- was captured, otherwise from interface naming in the router inventory (ge-/xe-/et- = Juniper).
+WITH ven AS (
+  SELECT router,
+         CASE WHEN MAX(CASE WHEN interface RLIKE '^(ge|xe|et|ae)-[0-9]' THEN 1 ELSE 0 END) = 1
+              THEN 'JUNIPER' ELSE 'CISCO/OTHER' END AS inventory_vendor
+  FROM silver_router_ports GROUP BY router),
+cap AS (SELECT router, MAX(newest_snapshot_date) AS newest, MAX(snapshot_date) AS captured_on,
+               first(source_format, true) AS source_format
+        FROM gold_ipccm_vrf_summary GROUP BY router),
+sub AS (SELECT DISTINCT vrf_ccsd FROM v_dn_subnets)
+SELECT coalesce(CASE cap.source_format WHEN 'JUNOS_FWD_TABLE' THEN 'JUNIPER'
+                                       WHEN 'IOSXR_SHOW_ROUTE' THEN 'CISCO/OTHER' END,
+                ven.inventory_vendor, 'UNKNOWN')                       AS vendor,
+       COUNT(*)                                                        AS dodnet_nipr_interfaces,
+       COUNT(cap.router)                                               AS router_captured,
+       COUNT_IF(cap.captured_on < cap.newest)                          AS from_older_capture,
+       COUNT_IF(i.vrf_ccsd IN (SELECT vrf_ccsd FROM sub))              AS with_subnets,
+       round(100.0 * COUNT_IF(i.vrf_ccsd IN (SELECT vrf_ccsd FROM sub)) / COUNT(*), 1) AS pct_with_subnets
+FROM v_dn_if i
+LEFT JOIN ven ON ven.router = i.router
+LEFT JOIN cap ON cap.router = i.router
+GROUP BY 1 ORDER BY 1;
+
 -- @name C2_site_coverage
 -- Same question per site: a site counts as covered if any of its NIPR circuits has subnets.
 WITH s AS (
