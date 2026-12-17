@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""
+ingest_ipccm_vrf_routes.py - IPCCM "show route vrf all" captures -> Delta tables.
+
+Runs on Databricks as a Python file job task, via %run, or via exec().
+Settings come from job parameters / environment variables (see CONFIG).
+"""
+# Pipeline: weekly per-router route captures (in show-commands_YYYYMMDD.tar)
+#   -> bronze_ipccm_route          raw route paths, one row per path
+#   -> silver_ipccm_vrf_route      typed + classified, exit interface resolved
+#   -> gold_ipccm_prefix_site_map  customer subnet -> router / interface / VRF CCSD / DoDNet site
+#   -> gold_ipccm_vrf_summary      route counts per router x VRF, inventory checks
+#   -> ipccm_ingest_log            one status row per router file
+#
+# Route kinds: PE_CE_LINK (C), LOCAL_ADDRESS (L), CE_LEARNED_BGP (B via CE), STATIC (S),
+#   REMOTE_PE (B via another PE), AGGREGATE_NULL0, DEFAULT_ROUTE, SYSTEM.
+# Depends on silver_router_ports and gold_dodnet_ccsd_vrf_map (ingest_dodnet_ccsd_vrf).
+# No site name / address / city / state / service center / SIPR status columns are read or written (CUI).
+
+
+import os, re, io, gzip, shutil, tarfile, zipfile, ipaddress
+from datetime import datetime, timezone
+import pandas as pd
+
+# =============================================================================
+# CONFIG - job parameters (KEY=VALUE args) override env vars, which override defaults
+# =============================================================================
+_PARAM_KEYS = ("TARGET_", "IPCCM_", "PORTS_TABLE", "DODNET_MAP_TABLE", "WRITE_FORMAT", "OUT_BASE")
+for _a in __import__("sys").argv[1:]:
+    _k, _eq, _v = _a.lstrip("-").partition("=")
+    if _eq and _k.upper().startswith(_PARAM_KEYS):   # accept only known setting names
+        os.environ[_k.upper()] = _v
+
+CATALOG = os.environ.get("TARGET_CATALOG", "databricks_catalog_prod_oe1")
+SCHEMA = os.environ.get("TARGET_SCHEMA", "global_routing")
+LANDING = os.environ.get("IPCCM_LANDING", f"/Volumes/{CATALOG}/{SCHEMA}/ipccm_show_commands")  # input tars / txt
+PORTS_TABLE = os.environ.get("PORTS_TABLE", f"{CATALOG}.{SCHEMA}.silver_router_ports")
+DODNET_MAP_TABLE = os.environ.get("DODNET_MAP_TABLE", f"{CATALOG}.{SCHEMA}.gold_dodnet_ccsd_vrf_map")
+REPROCESS = os.environ.get("IPCCM_REPROCESS", "false").lower() == "true"   # reload router-dates already loaded
+KEEP_WEEKS = int(os.environ.get("IPCCM_KEEP_WEEKS", "13"))                # bronze/silver history; 0 = keep all
+MAX_AGE_DAYS = int(os.environ.get("IPCCM_MAX_AGE_DAYS", "8"))             # freshness limit for newest capture
+FAIL_IF_STALE = os.environ.get("IPCCM_FAIL_IF_STALE", "true").lower() == "true"  # fail job -> alert
+# Which routers/VRFs to load, from gold_dodnet_ccsd_vrf_map:
+#   NIPR (default) = routers with a DoDNet NIPR circuit, NIPR VRF only.  NIPR,EVoIP = several services.
+#   DODNET = every router/VRF with any DoDNet circuit.  ALL = every router file and VRF (e.g. for DISN).
+SCOPE = os.environ.get("IPCCM_SCOPE", "NIPR").strip()
+WRITE_BATCH_FILES = int(os.environ.get("IPCCM_BATCH", "25"))              # router files per write
+WRITE_FORMAT = os.environ.get("WRITE_FORMAT", "delta")                    # 'parquet' for local tests
+OUT_BASE = os.environ.get("OUT_BASE", "")                                 # local tests: write to paths
+
+# Unused (original file-name pattern); discovery now uses discover().
+FILE_RE = re.compile(r"(?P<router>[A-Z0-9]{6,})_show_route_vrf_all_(?P<date>\d{8})\.txt$", re.I)
+
+def T(name):   # fully qualified table name
+    return f"{CATALOG}.{SCHEMA}.{name}"
+
+
+# =============================================================================
+# PARSER - plain Python, unit-testable without Spark
+# =============================================================================
+ROUTE_RE = re.compile(                                   # new route line: code, prefix, rest
+    r"^(?P<code>[A-Za-z]{1,2}\*?|[A-Za-z]{1,2} [A-Za-z0-9]{1,2}\*?)\s+"
+    r"(?P<prefix>\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})\s+(?P<rest>.*)$")
+CONT_RE = re.compile(r"^\s{6,}(?P<rest>(?:\[\d+/\d+\]\s+)?(?:via|is directly connected).*)$")  # extra path (ECMP)
+AD_RE = re.compile(r"^\[(?P<ad>\d+)/(?P<metric>\d+)\]\s*")                                       # [distance/metric]
+VIA_RE = re.compile(r"^via\s+(?P<nh>\d{1,3}(?:\.\d{1,3}){3})(?P<dflt>\s+\(nexthop in vrf default\))?(?P<tail>.*)$")
+CONN_RE = re.compile(r"^is directly connected(?P<tail>.*)$")
+TS_RE = re.compile(r"^\w{3} (\w{3}) +(\d{1,2}) (\d{2}:\d{2}:\d{2})(?:\.\d+)? UTC")             # capture time stamp
+PROMPT_RE = re.compile(r"^RP/\S+:(?P<router>[A-Z0-9]+)#")                                        # CLI prompt
+AGE_RE = re.compile(r"^(?:(\d+)y)?(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?$")                          # 1y31w, 5d19h
+
+PROTOCOL = {"B": "BGP", "C": "CONNECTED", "L": "LOCAL", "S": "STATIC", "O": "OSPF", "i": "ISIS",
+            "D": "EIGRP", "R": "RIP", "A": "ACCESS", "a": "APPLICATION", "U": "PER_USER_STATIC"}
+
+def age_seconds(a):
+    """Route age text ('9w4d', '17:45:32') -> seconds; None if not an age."""
+    if not a:
+        return None
+    if re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", a):
+        h, m, s = map(int, a.split(":"))
+        return h * 3600 + m * 60 + s
+    m = AGE_RE.match(a)
+    if not m or not any(m.groups()):
+        return None
+    y, w, d, h = (int(x or 0) for x in m.groups())
+    return ((y * 365 + w * 7 + d) * 24 + h) * 3600
+
+def _split_tail(tail):
+    """', <age>[, <interface>]' -> (age, interface)."""
+    parts = [p.strip() for p in tail.split(",") if p.strip()]
+    age = parts[0] if parts and age_seconds(parts[0]) is not None else None
+    iface = parts[-1] if parts and (age is None or len(parts) > 1) and parts[-1] != age else None
+    return age, iface
+
+def _path(rest):
+    """Route text after the prefix -> dict of path fields; None if unrecognised."""
+    d = dict(admin_distance=None, metric=None, next_hop=None, next_hop_in_default_vrf=False,
+             age_text=None, interface=None)
+    m = AD_RE.match(rest)
+    if m:
+        d.update(admin_distance=int(m.group("ad")), metric=int(m.group("metric")))
+        rest = rest[m.end():]
+    m = VIA_RE.match(rest)
+    if m:
+        d.update(next_hop=m.group("nh"), next_hop_in_default_vrf=bool(m.group("dflt")))
+        d["age_text"], d["interface"] = _split_tail(m.group("tail"))
+        return d
+    m = CONN_RE.match(rest)
+    if m:
+        d["age_text"], d["interface"] = _split_tail(m.group("tail"))
+        return d
+    return None
+
+def parse_route_text(text, source_file="", router_hint=None, date_hint=None):
+    """Parse one capture. Returns (rows: one dict per route path, meta: router/time/counts)."""
+    rows, vrf, last = [], None, None
+    router, captured_at = router_hint, None
+    year = int(date_hint[:4]) if date_hint else datetime.now(timezone.utc).year   # time stamp has no year
+    unparsed = 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if captured_at is None:
+            m = TS_RE.match(line)
+            if m:
+                captured_at = datetime.strptime(f"{year} {m.group(1)} {m.group(2)} {m.group(3)}",
+                                                "%Y %b %d %H:%M:%S").replace(tzinfo=timezone.utc)
+                continue
+        m = PROMPT_RE.match(line)
+        if m:
+            router = router or m.group("router")
+            continue
+        if line.startswith("VRF:"):                     # start of a new VRF section
+            vrf, last = line[4:].strip(), None
+            continue
+        # Skip blanks, the 'Codes:' legend, 'Gateway of last resort', '% No matching routes'
+        if not line.strip() or line.startswith(("Codes:", "Gateway of last resort", "%")) \
+                or re.match(r"^\s{6,}[A-Za-z0-9*()>!]{1,3} - ", line):
+            continue
+        m = ROUTE_RE.match(line)                        # new route -> path_index 0
+        if m and vrf is not None:
+            p = _path(m.group("rest"))
+            if p is None:
+                unparsed += 1
+                continue
+            code = m.group("code").replace(" ", "")
+            last = dict(vrf=vrf, route_code=code, prefix=m.group("prefix"))
+            rows.append({**last, "path_index": 0, **p, "line_no": n, "raw_line": line.rstrip()})
+            continue
+        m = CONT_RE.match(line)                         # extra path of previous route -> path_index 1..n
+        if m and last is not None:
+            p = _path(m.group("rest"))
+            if p:
+                last["_paths"] = last.get("_paths", 1) + 1
+                base = {k: v for k, v in last.items() if k != "_paths"}
+                rows.append({**base, "path_index": last["_paths"] - 1, **p, "line_no": n, "raw_line": line.rstrip()})
+                continue
+        unparsed += 1
+    meta = dict(router=router, captured_at=captured_at, source_file=source_file,
+                route_rows=len(rows), unparsed_lines=unparsed,
+                vrf_count=len({r["vrf"] for r in rows}))
+    return rows, meta
+
+
+# =============================================================================
+# JUNIPER (Junos) PARSER - "show route forwarding-table" captures
+# =============================================================================
+# Junos routers (e.g. UJEPELM030) are captured with `show route forwarding-table`
+# (file ROUTER.show_route_forwarding-table_except_perm_except_ulst.DATE.txt). It lists the
+# FORWARDING table, grouped by 'Routing table: <instance>.<family>'. Instance names are the
+# service IDs, as on Cisco (DKL300316 = NIPR). Columns:
+#   Destination  Type  RtRef  Next hop  Type  Index  NhRef  Netif
+# Examples (VRF DKL300316.inet):
+#   33.80.143.12/30    intf  0               rslv  1376  1  ge-2/2/9.400   <- connected link
+#   131.63.24.29/32    user  0  33.80.143.14 ucst  1375  5  ge-2/2/9.400   <- customer subnet
+#   131.63.24.30/32    user  0                indr  1057366  3              <- behind another router:
+#                          33.20.9.70   Push 24, Push 24268, Push 78761(top)  12500  2 xe-3/0/0.0
+# There is no protocol, distance or age. A 'user' route with a direct next hop and no MPLS
+# labels is a customer route (CE_LEARNED); one with 'indr' or Push/Swap labels is remote.
+
+JUNOS_TABLE_RE = re.compile(r"^\s*Routing table:\s*(?P<table>\S+)")
+JUNOS_DEST_RE = re.compile(r"^(?P<dest>\S+)\s+(?P<rtype>user|intf|dest|perm|clon|rjct|dscd|iddn|ifdn|rslv|ulst|sdef)\b\s*(?P<rtref>\d+)?\s*(?P<rest>.*)$")
+JUNOS_NH_TYPES = {"ucst", "locl", "rslv", "recv", "bcst", "mcst", "indr", "comp", "dscd", "rjct",
+                  "ulst", "hold", "mdsc", "iddn", "tunl", "sftw", "unilist", "flood"}
+IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+LABEL_RE = re.compile(r"\b(Push|Swap|Pop)\b")
+NETIF_RE = re.compile(r"^(ge|xe|et|ae|so|lt|irb|lsi|fxp|em|lo|reth|vlan|gr|ip|ms|vt|mt)-?[\d.]", re.I)
+
+def _junos_nh(rest):
+    """'33.80.143.14 ucst 1375 5 ge-2/2/9.400' -> dict(next_hop, nh_type, netif, labelled)."""
+    labelled = bool(LABEL_RE.search(rest))
+    toks = rest.replace(",", " ").split()
+    nh = toks[0] if toks and IPV4_RE.match(toks[0]) else None
+    nh_type = next((t for t in toks if t in JUNOS_NH_TYPES), None)
+    last = toks[-1] if toks else ""
+    netif = last if NETIF_RE.match(last) else None
+    return dict(next_hop=nh, nh_type=nh_type, netif=netif, labelled=labelled)
+
+def parse_junos_fwd_text(text, source_file="", router_hint=None, date_hint=None):
+    """Parse one Junos 'show route forwarding-table' capture into the same row dicts as
+    parse_route_text, so to_silver and everything after it work unchanged.
+    Only IPv4 tables (*.inet) are kept; inet6, mpls, vpls, bridge, dhcp-snooping are skipped."""
+    rows, table, cur, unparsed = [], None, None, 0
+    def emit():
+        nonlocal cur
+        if cur is None:
+            return
+        c, cur = cur, None
+        if c["rtype"] == "intf":                      # the router's own interface subnet / address
+            code = "L" if (c["nh_type"] == "locl" or c["prefix"].endswith("/32")) else "C"
+            nh, iface, remote = None, c["netif"], False
+        elif c["rtype"] == "user":
+            remote = c["labelled"] or c["nh_type"] == "indr"
+            if c["nh_type"] in ("dscd", "rjct"):
+                code, nh, iface = "B", "0.0.0.0", "Null0"     # discard -> AGGREGATE_NULL0
+            else:
+                code = "B"
+                nh = None if remote else c["next_hop"]        # remote next hop is a core router, not the PE
+                iface = None if remote else c["netif"]
+        else:                                          # dest (ARP/host entries), clon, ... : not routes
+            return
+        rows.append(dict(vrf=c["vrf"], route_code=code, prefix=c["prefix"], path_index=0,
+                         admin_distance=None, metric=None, next_hop=nh,
+                         next_hop_in_default_vrf=bool(code == "B" and remote),
+                         age_text=None, interface=iface, line_no=c["line_no"], raw_line=c["raw_line"]))
+    for n, line in enumerate(text.splitlines(), 1):
+        m = JUNOS_TABLE_RE.match(line)
+        if m:
+            emit()
+            inst, _, fam = m.group("table").rpartition(".")
+            if fam != "inet":
+                table = None                            # inet6 / mpls / vpls / bridge ... skipped
+            else:                                       # default.inet = global table -> system
+                table = "**" + inst if inst in ("default", "master") or inst.startswith("__") else inst
+            continue
+        if table is None:
+            continue
+        if not line.strip() or line.lstrip().startswith(("Internet", "Destination", "Enabled protocols")):
+            continue
+        m = JUNOS_DEST_RE.match(line)
+        if m and not line[0].isspace():
+            emit()
+            dest = "0.0.0.0/0" if m.group("dest") == "default" else m.group("dest")
+            if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$", dest):
+                continue                                # MAC, label or interface entries
+            cur = dict(vrf=table, prefix=dest, rtype=m.group("rtype"), line_no=n,
+                       raw_line=line.rstrip(), **_junos_nh(m.group("rest")))
+            continue
+        if line[:1].isspace():                          # extra next hops / indr / label lines
+            if cur is not None:
+                info = _junos_nh(line.strip())
+                cur["labelled"] = cur["labelled"] or info["labelled"]
+                if info["nh_type"] == "indr":
+                    cur["nh_type"] = "indr"
+                if cur["next_hop"] is None and not cur["labelled"] and info["next_hop"]:
+                    cur["next_hop"], cur["netif"] = info["next_hop"], info["netif"] or cur["netif"]
+            continue
+        unparsed += 1
+    emit()
+    captured_at = (datetime.strptime(date_hint, "%Y%m%d").replace(tzinfo=timezone.utc)
+                   if date_hint else None)          # Junos capture has no time stamp: use the file date
+    meta = dict(router=router_hint, captured_at=captured_at, source_file=source_file,
+                route_rows=len(rows), unparsed_lines=unparsed,
+                vrf_count=len({r["vrf"] for r in rows}))
+    return rows, meta
+
+def is_junos_capture(name, head):
+    """Junos forwarding-table capture? (by file name or content)"""
+    norm = re.sub(r"[^a-z0-9]+", "_", os.path.basename(name).lower())
+    return "forwarding_table" in norm or bool(re.search(r"^\s*Routing table:\s*\S+\.inet\b", head or "", re.M))
+
+
+# =============================================================================
+# CLASSIFY + RESOLVE EXIT INTERFACE - pandas, one router at a time
+# =============================================================================
+SYSTEM_IF = re.compile(r"^(nV-Loopback|Loopback|EINT|Null)", re.I)   # router-internal interfaces
+
+def ip_int(s):
+    """Dotted IPv4 -> int (for range checks); None if missing/invalid."""
+    try:
+        return int(ipaddress.IPv4Address(s))
+    except Exception:
+        return None
+
+def to_silver(rows, meta, snapshot_date):
+    """Parsed rows -> pandas DataFrame with silver columns (IP ranges, protocol, route_kind, exit interface)."""
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df.insert(0, "snapshot_date", pd.to_datetime(snapshot_date).date())
+    df.insert(1, "captured_at", meta["captured_at"])
+    df.insert(2, "router", meta["router"])
+    df["source_file"] = meta["source_file"]
+    df["source_format"] = meta.get("source_format", "IOSXR_SHOW_ROUTE")   # IOSXR_SHOW_ROUTE / JUNOS_FWD_TABLE
+    # Prefix -> numeric start/end so containment is a simple comparison
+    nets = df.prefix.map(lambda p: ipaddress.IPv4Network(p, strict=False))
+    df["network_ip"] = nets.map(lambda n: str(n.network_address))
+    df["prefix_len"] = nets.map(lambda n: n.prefixlen).astype("int32")
+    df["ip_start"] = nets.map(lambda n: int(n.network_address)).astype("int64")
+    df["ip_end"] = nets.map(lambda n: int(n.broadcast_address)).astype("int64")
+    df["next_hop_int"] = df.next_hop.map(ip_int).astype("Int64")
+    df["protocol"] = df.route_code.str.rstrip("*").str[0].map(PROTOCOL).fillna("OTHER")
+    df["is_candidate_default"] = df.route_code.str.endswith("*")
+    df["age_seconds"] = df.age_text.map(age_seconds).astype("Int64")
+    df["is_system_vrf"] = df.vrf.str.startswith("**")
+    df["service_id"] = df.vrf.where(~df.is_system_vrf)       # VRF name = inventory service ID
+
+    # route_kind: rules applied in order; later rules win
+    iface = df.interface.fillna("")
+    kind = pd.Series("OTHER", index=df.index)
+    kind[df.protocol.eq("BGP") & df.next_hop_in_default_vrf] = "REMOTE_PE"
+    kind[df.protocol.eq("BGP") & ~df.next_hop_in_default_vrf] = "CE_LEARNED_BGP"
+    kind[df.protocol.eq("STATIC")] = "STATIC"
+    kind[df.protocol.eq("CONNECTED")] = "PE_CE_LINK"
+    kind[df.protocol.eq("LOCAL")] = "LOCAL_ADDRESS"
+    kind[iface.str.match(r"^Null", case=False) | df.next_hop.eq("0.0.0.0")] = "AGGREGATE_NULL0"
+    kind[df.prefix.eq("0.0.0.0/0")] = "DEFAULT_ROUTE"
+    kind[df.is_system_vrf | iface.str.match(SYSTEM_IF.pattern, case=False) & ~iface.str.match("^Null", case=False)] = "SYSTEM"
+    df["route_kind"] = kind
+
+    # Exit interface: (1) named on the route, else (2) connected /30 in same VRF containing the next hop
+    df["attachment_interface"] = df.interface.where(kind.isin(["PE_CE_LINK", "LOCAL_ADDRESS", "STATIC", "CE_LEARNED_BGP"]))
+    df["attachment_method"] = df.attachment_interface.notna().map({True: "ROUTE_INTERFACE", False: None})
+    df["attachment_subnet"] = df.prefix.where(kind.eq("PE_CE_LINK"))
+    conn = df[kind.eq("PE_CE_LINK") & df.interface.notna()][["vrf", "prefix", "ip_start", "ip_end", "prefix_len", "interface"]]
+    need = df.attachment_interface.isna() & df.next_hop_int.notna() & kind.isin(["CE_LEARNED_BGP", "STATIC"])
+    if need.any() and not conn.empty:
+        by_vrf = {v: g.sort_values("prefix_len", ascending=False) for v, g in conn.groupby("vrf")}
+        def find(r):   # most specific connected subnet containing the next hop
+            g = by_vrf.get(r.vrf)
+            if g is None:
+                return (None, None)
+            hit = g[(g.ip_start <= r.next_hop_int) & (g.ip_end >= r.next_hop_int)]
+            return (hit.interface.iloc[0], hit.prefix.iloc[0]) if len(hit) else (None, None)
+        res = df.loc[need].apply(find, axis=1, result_type="expand")
+        df.loc[need, "attachment_interface"] = res[0]
+        df.loc[need, "attachment_subnet"] = res[1]
+        df.loc[need & res[0].notna(), "attachment_method"] = "CONNECTED_SUBNET"
+    df["remote_pe_loopback"] = df.next_hop.where(kind.eq("REMOTE_PE"))   # other PE's loopback
+    df["next_hop_int"] = df.next_hop_int.astype("float").astype("Int64")
+    return df
+
+
+# =============================================================================
+# DISCOVERY - find captures in the volume (loose, gzipped, or inside nested archives)
+# =============================================================================
+ROUTER_PART = re.compile(r"^[A-Za-z]{4,}[0-9]{2,}[A-Za-z0-9]*$")   # router-name shape
+ARCHIVE_EXT = (".tar", ".tar.gz", ".tgz", ".zip")
+MAX_MEMBER_BYTES = 2_000_000_000
+
+def _looks_like_route_table(head):
+    """Content check: VRF headers + the IOS-XR route code legend."""
+    cisco = bool(re.search(r"^\s*VRF:\s*\S+", head, re.M)) and "C - connected" in head
+    junos = bool(re.search(r"^\s*Routing table:\s*\S+\.inet\b", head, re.M)) and "RtRef" in head
+    return cisco or junos
+
+def _name_says_route_vrf_all(name):
+    """File name check: Cisco show_route_vrf_all or Junos show_route_forwarding-table,
+    excluding summary/ipv6/detail/count variants."""
+    norm = re.sub(r"[^a-z0-9]+", "_", os.path.basename(name).lower())
+    wanted = "show_route_vrf_all" in norm or "show_route_forwarding_table" in norm
+    return wanted and not re.search(r"summary|ipv6|detail|count", norm)
+
+def _router_from(name, head):
+    """Router name from CLI prompt, else file name before 'show', else any router-shaped path part."""
+    m = re.search(r"^RP/\S+:([A-Za-z0-9]+)#", head or "", re.M)
+    if m:
+        return m.group(1).upper()
+    base = os.path.basename(name)
+    m = re.match(r"([A-Za-z0-9]{6,}?)[_\-. ]+show", base, re.I)
+    if m:
+        return m.group(1).upper()
+    for part in [re.sub(r"\.[^.]*$", "", base)] + list(reversed(name.replace("\\", "/").split("/")[:-1])):
+        for tok in re.split(r"[^A-Za-z0-9]+", part):
+            if ROUTER_PART.match(tok):
+                return tok.upper()
+    return None
+
+def _date_from(*names):
+    """First YYYYMMDD found in the given names (file name first)."""
+    for n in names:
+        for part in reversed(re.split(r"[/\\]", n or "")):
+            m = re.search(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})(?!\d)", part)
+            if m:
+                return "".join(m.groups())
+    return None
+
+def _decode(raw):
+    """Bytes -> text, un-gzipping if needed."""
+    if raw[:2] == b"\x1f\x8b":                       # gzip magic number
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+def _members(path):
+    """Yield (member_name, bytes) for every file in a .tar/.tgz/.zip, recursing into nested archives."""
+    def from_tar(tf, prefix):
+        for m in tf:
+            if not m.isfile() or m.size > MAX_MEMBER_BYTES:
+                continue
+            raw = tf.extractfile(m).read()
+            name = f"{prefix}{m.name}"
+            if m.name.lower().endswith(ARCHIVE_EXT):
+                yield from from_bytes(raw, name + "::")
+            else:
+                yield name, raw
+    def from_zip(zf, prefix):
+        for n in zf.namelist():
+            if n.endswith("/"):
+                continue
+            raw = zf.read(n)
+            if n.lower().endswith(ARCHIVE_EXT):
+                yield from from_bytes(raw, f"{prefix}{n}::")
+            else:
+                yield f"{prefix}{n}", raw
+    def from_bytes(raw, prefix):
+        bio = io.BytesIO(raw)
+        if zipfile.is_zipfile(bio):
+            with zipfile.ZipFile(bio) as zf:
+                yield from from_zip(zf, prefix)
+        else:
+            bio.seek(0)
+            with tarfile.open(fileobj=bio, mode="r:*") as tf:
+                yield from from_tar(tf, prefix)
+    if path.lower().endswith(".zip"):
+        with zipfile.ZipFile(path) as zf:
+            yield from from_zip(zf, "")
+    else:
+        with tarfile.open(path, mode="r|*") as tf:       # streaming: archive never fully in memory
+            yield from from_tar(tf, "")
+
+LOCAL_TMP = os.environ.get("IPCCM_LOCAL_TMP", "/tmp/ipccm_landing")
+# Load only some files in the volume, e.g. IPCCM_ONLY_FILES=show-commands_20260725.tar
+# Comma-separated; * wildcards allowed (show-commands_202607*). Empty = every file.
+# A full /Volumes/... path also works: only the file name part is compared.
+ONLY_FILES = [os.path.basename(x.strip().rstrip("/")) for x in os.environ.get("IPCCM_ONLY_FILES", "").split(",")
+              if x.strip()]
+
+def _wanted(rel):
+    """True when the file is selected by IPCCM_ONLY_FILES (or no selection is set)."""
+    import fnmatch
+    return not ONLY_FILES or any(fnmatch.fnmatch(os.path.basename(rel), pat) or fnmatch.fnmatch(rel, pat)
+                                 for pat in ONLY_FILES)
+_SKIP_DOWNLOAD = set()      # archives already loaded: listed but not downloaded
+
+def _fuse_files(landing):
+    """Files under the volume through the local /Volumes mount. None when the mount is not usable."""
+    if not os.path.isdir(landing):
+        return None
+    out = []
+    for root, _, files in os.walk(landing):
+        for f in sorted(files):
+            out.append((os.path.relpath(os.path.join(root, f), landing), os.path.join(root, f)))
+    if [n for n, _ in out] == ["mount.err"] or not out:
+        try:
+            msg = open(os.path.join(landing, "mount.err")).read().strip()[:500]
+            print(f"Volume mount not usable on this compute (mount.err: {msg}); using the Files API instead.")
+        except Exception:
+            print("Volume folder looks empty through the local mount; trying the Files API.")
+        return None
+    return out
+
+def _api_files(landing):
+    """List the volume with the Databricks Files API (no /Volumes mount needed)."""
+    from databricks.sdk import WorkspaceClient
+    w = WorkspaceClient()
+    out, stack = [], [landing.rstrip("/")]
+    while stack:
+        d = stack.pop()
+        for e in w.files.list_directory_contents(d):
+            if e.is_directory:
+                stack.append(e.path.rstrip("/"))
+            else:
+                out.append((e.path[len(landing.rstrip("/")) + 1:], e.path))
+    return w, sorted(out)
+
+def _landing_files(landing):
+    """Yield (relative_name, local_path, delete_after): mount first, else Files API download to /tmp."""
+    if ONLY_FILES:
+        print(f"IPCCM_ONLY_FILES={','.join(ONLY_FILES)}: other files in the volume are ignored")
+    files = _fuse_files(landing)
+    if files is not None:
+        for rel, p in files:
+            if _wanted(rel):
+                yield rel, p, False
+        return
+    w, files = _api_files(landing)
+    files = [(rel, remote) for rel, remote in files if _wanted(rel)]
+    print(f"Files API: {len(files)} file(s) in {landing}")
+    os.makedirs(LOCAL_TMP, exist_ok=True)
+    for rel, remote in files:
+        if rel in _SKIP_DOWNLOAD:
+            yield rel, None, False
+            continue
+        local = os.path.join(LOCAL_TMP, re.sub(r"[^A-Za-z0-9._-]+", "_", rel))
+        print(f"  downloading {rel}")
+        resp = w.files.download(remote)
+        with open(local, "wb") as fh:
+            shutil.copyfileobj(resp.contents, fh, 8 * 1024 * 1024)
+        yield rel, local, True
+
+_SCOPE_CACHE = {}
+
+def load_scope():
+    """(routers, vrfs) to keep, from gold_dodnet_ccsd_vrf_map and IPCCM_SCOPE; (None, None) = keep everything.
+    Example: NIPR -> routers like UJEWWPA030 that carry a DoDNet NIPR circuit, VRFs {'DKL300316'}."""
+    if "v" in _SCOPE_CACHE:
+        return _SCOPE_CACHE["v"]
+    if SCOPE.upper() == "ALL":
+        _SCOPE_CACHE["v"] = (None, None)
+        return _SCOPE_CACHE["v"]
+    dmap = _read("gold_dodnet_ccsd_vrf_map", DODNET_MAP_TABLE)
+    if dmap is None:
+        raise RuntimeError(f"IPCCM_SCOPE={SCOPE} needs {DODNET_MAP_TABLE}; run the DoDNet ingest first "
+                           "or set IPCCM_SCOPE=ALL")
+    d = dmap.filter("router IS NOT NULL AND service_id IS NOT NULL")
+    if SCOPE.upper() != "DODNET":
+        names = [x.strip().upper() for x in SCOPE.split(",") if x.strip()]
+        d = d.filter(F.upper(F.col("service_name")).isin(names))
+    rows = d.select("router", "service_id").distinct().collect()
+    routers = {r.router.upper() for r in rows}
+    vrfs = {r.service_id for r in rows}
+    if not routers:
+        raise RuntimeError(f"IPCCM_SCOPE={SCOPE}: no matching rows in {DODNET_MAP_TABLE} "
+                           "(check the service_name spelling, e.g. NIPR)")
+    print(f"IPCCM_SCOPE={SCOPE}: {len(routers)} router(s), VRF(s) {', '.join(sorted(vrfs))}; other files skipped")
+    _SCOPE_CACHE["v"] = (routers, vrfs)
+    return _SCOPE_CACHE["v"]
+
+def discover(landing, skip_archives=frozenset(), routers=None):
+    """Yield (snapshot_date 'YYYY-MM-DD', router, source_name, text) for every route capture found.
+    A file counts when its name says show_route_vrf_all OR its content is a VRF route table."""
+    seen = {"files": 0, "matched": 0, "skipped": [], "out_of_scope": 0}
+    def consider(name, raw, archive_name=""):
+        seen["files"] += 1
+        inner = re.sub(r"\.gz$", "", name, flags=re.I)
+        by_name = _name_says_route_vrf_all(inner)
+        # Other show commands are skipped without decoding
+        names_other_command = (not by_name) and re.search(r"show[_\- ]", os.path.basename(inner), re.I)
+        if names_other_command:
+            if len(seen["skipped"]) < 25:
+                seen["skipped"].append(name)
+            return None
+        if routers is not None and by_name:            # out-of-scope router: skip before decoding
+            r0 = _router_from(inner, "")
+            if r0 and r0 not in routers:
+                seen["out_of_scope"] += 1
+                return None
+        text = _decode(raw)
+        head = text[:20000]
+        if not (by_name or _looks_like_route_table(head)):
+            if len(seen["skipped"]) < 25:
+                seen["skipped"].append(name)
+            return None
+        router = _router_from(inner, head)
+        date = _date_from(inner, archive_name)
+        if not date:                                   # fallback: capture time stamp, then today
+            m = TS_RE.match(head.lstrip())
+            now = datetime.now(timezone.utc)
+            date = (datetime.strptime(f"{now.year} {m.group(1)} {m.group(2)}", "%Y %b %d").strftime("%Y%m%d")
+                    if m else now.strftime("%Y%m%d"))
+        if not router:
+            print(f"  ! route table without a router name, skipped: {name}")
+            return None
+        seen["matched"] += 1
+        return (_d(date), router, name, text)
+    for f, p, cleanup in _landing_files(landing):
+        try:
+            if f in skip_archives:                     # already in ipccm_ingest_log
+                print(f"Skipping {f}: already loaded (IPCCM_REPROCESS=true to load it again)")
+                continue
+            if f.lower().endswith(ARCHIVE_EXT):
+                print(f"Reading archive {f}")
+                for name, raw in _members(p):
+                    r = consider(f"{f}::{name}", raw, f)
+                    if r:
+                        yield r
+            else:
+                with open(p, "rb") as fh:
+                    r = consider(f, fh.read())
+                if r:
+                    yield r
+        finally:
+            if cleanup and p:                          # remove Files API temp download
+                os.remove(p)
+    print(f"Scanned {seen['files']} file(s); {seen['matched']} route-table capture(s) found"
+          + (f"; {seen['out_of_scope']} router file(s) outside IPCCM_SCOPE skipped." if seen["out_of_scope"] else "."))
+    if seen["matched"] == 0 and seen["skipped"]:
+        print("No route tables matched. First files seen (send this list if it looks wrong):")
+        for n in seen["skipped"]:
+            print("   ", n)
+
+def _d(s):   # 'YYYYMMDD' -> 'YYYY-MM-DD'
+    return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+
+# =============================================================================
+# WRITE HELPERS - Spark / Unity Catalog
+# =============================================================================
+from pyspark.sql import functions as F, types as Tp
+
+def _write(sdf, name, mode="overwrite", partition=None):
+    """Save Spark DataFrame as UC table (or a path when OUT_BASE is set)."""
+    w = sdf.write.mode(mode).format(WRITE_FORMAT)
+    if mode == "overwrite":
+        w = w.option("overwriteSchema", "true")
+    else:
+        w = w.option("mergeSchema", "true")             # lets appends add new columns (source_format)
+    if partition:
+        w = w.partitionBy(partition)
+    if OUT_BASE:
+        w.save(os.path.join(OUT_BASE, name))
+    else:
+        w.saveAsTable(T(name))
+
+def _read(name, table=None):
+    """Table as Spark DataFrame, or None if it does not exist yet."""
+    if OUT_BASE:
+        p = os.path.join(OUT_BASE, name)
+        return spark.read.format(WRITE_FORMAT).load(p) if os.path.exists(p) else None
+    t = table or T(name)
+    return spark.table(t) if spark.catalog.tableExists(t) else None
+
+# Bronze and silver are written from the same DataFrame; these lists select the columns.
+BRONZE_COLS = ["snapshot_date", "captured_at", "router", "vrf", "route_code", "prefix", "path_index",
+               "admin_distance", "metric", "next_hop", "next_hop_in_default_vrf", "age_text",
+               "interface", "line_no", "raw_line", "source_file", "source_format"]
+SILVER_COLS = ["snapshot_date", "captured_at", "router", "vrf", "service_id", "is_system_vrf",
+               "route_code", "protocol", "is_candidate_default", "route_kind", "prefix", "network_ip",
+               "prefix_len", "ip_start", "ip_end", "path_index", "admin_distance", "metric",
+               "next_hop", "next_hop_int", "next_hop_in_default_vrf", "remote_pe_loopback",
+               "interface", "attachment_interface", "attachment_subnet", "attachment_method",
+               "age_text", "age_seconds", "line_no", "source_file", "source_format"]
+
+def _to_spark(pdf, cols):
+    """pandas -> Spark with fixed schema (_TYPES); converts numpy/pandas scalars; adds ingested_at."""
+    def py(v):
+        if v is None or v is pd.NA or (isinstance(v, float) and v != v):
+            return None
+        if isinstance(v, pd.Timestamp):
+            return v.to_pydatetime()
+        return v.item() if hasattr(v, "item") else v
+    ints = [isinstance(_TYPES.get(c), (Tp.IntegerType, Tp.LongType)) for c in cols]
+    def cv(v, is_int):
+        v = py(v)
+        return int(v) if is_int and v is not None else v
+    data = [tuple(cv(v, i) for v, i in zip(r, ints)) for r in pdf[cols].itertuples(index=False, name=None)]
+    sdf = spark.createDataFrame(data, schema=_schema(cols))
+    return sdf.withColumn("ingested_at", F.current_timestamp())
+
+# Non-string column types; anything not listed is StringType
+_TYPES = {"snapshot_date": Tp.DateType(), "captured_at": Tp.TimestampType(), "path_index": Tp.IntegerType(),
+          "admin_distance": Tp.IntegerType(), "metric": Tp.LongType(), "line_no": Tp.IntegerType(),
+          "next_hop_in_default_vrf": Tp.BooleanType(), "is_system_vrf": Tp.BooleanType(),
+          "is_candidate_default": Tp.BooleanType(), "prefix_len": Tp.IntegerType(),
+          "ip_start": Tp.LongType(), "ip_end": Tp.LongType(), "next_hop_int": Tp.LongType(),
+          "age_seconds": Tp.LongType()}
+
+def _schema(cols):
+    return Tp.StructType([Tp.StructField(c, _TYPES.get(c, Tp.StringType()), True) for c in cols])
+
+
+# =============================================================================
+# BRONZE + SILVER LOAD
+# =============================================================================
+# Login-failure text in a capture with no routes
+LOGIN_ERROR_RE = re.compile(r"authentication fail|login (incorrect|invalid|failed)|permission denied|"
+                            r"access denied|connection (refused|timed out|closed)|timed? ?out|"
+                            r"unable to connect|host key|% ?bad passwords?", re.I)
+
+def load_routes():
+    """Load every new router capture. A capture with no routes (login error, empty or cut-off file)
+    is logged and NOT written, so that router keeps its last good snapshot in gold."""
+    existing, done_archives, in_bronze = set(), set(), set()
+    scope_routers, scope_vrfs = load_scope()
+    br = _read("bronze_ipccm_route")
+    lg = _read("ipccm_ingest_log")
+    # Skip router-dates and archives already loaded (unless REPROCESS)
+    if br is not None:
+        in_bronze = {(str(r.snapshot_date), r.router) for r in br.select("snapshot_date", "router").distinct().collect()}
+        if not REPROCESS:
+            existing = in_bronze
+    if lg is not None and not REPROCESS:
+        done_archives = {r.archive for r in lg.filter("archive IS NOT NULL").select("archive").distinct().collect()}
+    _SKIP_DOWNLOAD.clear(); _SKIP_DOWNLOAD.update(done_archives)
+    print(f"{len(existing)} router-snapshots already loaded; scanning {LANDING}")
+    log, batch, done, n = [], [], set(), 0
+    first_write = br is None
+
+    def flush():
+        """Write the batch: first run overwrites; later runs delete same router-dates, then append."""
+        nonlocal first_write, batch
+        if not batch:
+            return
+        pdf = pd.concat(batch, ignore_index=True)
+        keys = pdf[["snapshot_date", "router"]].drop_duplicates()
+        mode = "overwrite" if first_write else "append"
+        # Delete first only when a router-date is already in bronze (REPROCESS); otherwise just append
+        if not first_write and not OUT_BASE and any((str(r.snapshot_date), r.router) in in_bronze
+                                                    for r in keys.itertuples(index=False)):
+            _delete_keys(keys)
+        _write(_to_spark(pdf, BRONZE_COLS), "bronze_ipccm_route", mode, "snapshot_date")
+        _write(_to_spark(pdf, SILVER_COLS), "silver_ipccm_vrf_route", mode, "snapshot_date")
+        first_write = False
+        print(f"  wrote {len(pdf):,} route rows from {pdf.router.nunique()} router file(s)")
+        batch = []
+
+    for snap, router, name, text in discover(LANDING, done_archives, scope_routers):
+        if scope_routers is not None and router not in scope_routers:   # name had no router; content did
+            continue
+        if (snap, router) in existing or (snap, router) in done:
+            continue
+        done.add((snap, router))
+        if is_junos_capture(name, text[:20000]):       # Juniper: forwarding-table format
+            fmt = "JUNOS_FWD_TABLE"
+            rows, meta = parse_junos_fwd_text(text, name, router, snap.replace("-", ""))
+        else:                                           # Cisco IOS-XR: show route vrf all
+            fmt = "IOSXR_SHOW_ROUTE"
+            rows, meta = parse_route_text(text, name, router, snap.replace("-", ""))
+        meta["source_format"] = fmt
+        meta["router"] = router
+        had_rows = bool(rows)
+        if scope_vrfs is not None and rows:            # keep only in-scope VRFs (e.g. NIPR = DKL300316)
+            rows = [r for r in rows if r["vrf"] in scope_vrfs]
+            meta["route_rows"] = len(rows)
+            meta["vrf_count"] = len({r["vrf"] for r in rows})
+        # Status: LOADED (has routes) / LOGIN_ERROR / NO_ROUTES; only LOADED is written
+        if rows:
+            status = "LOADED"
+        elif had_rows:
+            status = "NO_IN_SCOPE_VRF"                 # routes found, but none in the IPCCM_SCOPE VRFs
+        elif LOGIN_ERROR_RE.search(text[:5000]):
+            status = "LOGIN_ERROR"
+        else:
+            status = "NO_ROUTES"
+        log.append(dict(snapshot_date=snap, router=router, archive=name.split("::")[0] if "::" in name else None,
+                        source_file=name, source_format=fmt, status=status, route_rows=meta["route_rows"],
+                        vrf_count=meta["vrf_count"], unparsed_lines=meta["unparsed_lines"]))
+        if status != "LOADED":
+            print(f"  {snap} {router}: {status}, not loaded; keeping its last good snapshot")
+            continue
+        print(f"  {snap} {router}: {meta['route_rows']:,} routes, {meta['vrf_count']} VRFs, "
+              f"{meta['unparsed_lines']} unparsed lines")
+        batch.append(to_silver(rows, meta, snap))
+        n += 1
+        if n % WRITE_BATCH_FILES == 0:
+            flush()
+    flush()
+    _write_log(log)
+    bad = [l for l in log if l["status"] != "LOADED"]
+    print(f"{n} new route capture(s) loaded; {len(bad)} not loaded "
+          f"({', '.join(sorted({l['status'] for l in bad})) or 'none'})")
+    return log
+
+LOG_COLS = ["snapshot_date", "router", "archive", "source_file", "source_format", "status", "route_rows", "vrf_count", "unparsed_lines"]
+
+def _write_log(log):
+    """Append one status row per router file to ipccm_ingest_log."""
+    if not log:
+        return
+    pdf = pd.DataFrame(log)[LOG_COLS]
+    pdf["snapshot_date"] = pd.to_datetime(pdf.snapshot_date).dt.date
+    sch = Tp.StructType([Tp.StructField("snapshot_date", Tp.DateType()), Tp.StructField("router", Tp.StringType()),
+                         Tp.StructField("archive", Tp.StringType()), Tp.StructField("source_file", Tp.StringType()),
+                         Tp.StructField("source_format", Tp.StringType()),
+                         Tp.StructField("status", Tp.StringType()), Tp.StructField("route_rows", Tp.LongType()),
+                         Tp.StructField("vrf_count", Tp.LongType()), Tp.StructField("unparsed_lines", Tp.LongType())])
+    data = [(r.snapshot_date, r.router, r.archive, r.source_file, r.source_format, r.status, int(r.route_rows),
+             int(r.vrf_count), int(r.unparsed_lines)) for r in pdf.itertuples(index=False)]
+    sdf = spark.createDataFrame(data, sch).withColumn("logged_at", F.current_timestamp())
+    _write(sdf, "ipccm_ingest_log", "append")
+
+def apply_retention():
+    """Drop bronze/silver snapshots older than KEEP_WEEKS, but never a router's newest snapshot."""
+    if KEEP_WEEKS <= 0 or OUT_BASE:
+        return
+    from datetime import timedelta
+    for t in ("bronze_ipccm_route", "silver_ipccm_vrf_route"):
+        if not spark.catalog.tableExists(T(t)):
+            continue
+        newest = spark.sql(f"SELECT max(snapshot_date) d FROM {T(t)}").first().d
+        cutoff = newest - timedelta(weeks=KEEP_WEEKS)
+        n_old = spark.sql(f"SELECT count(*) n FROM {T(t)} WHERE snapshot_date < DATE'{cutoff}'").first().n
+        if n_old == 0:
+            print(f"Retention: {t} has nothing older than {cutoff}")
+            continue
+        # One statement: delete rows older than the cutoff unless they are that router's newest snapshot
+        spark.sql(f"""MERGE INTO {T(t)} AS t
+            USING (SELECT router, max(snapshot_date) AS newest FROM {T(t)} GROUP BY router) AS k
+            ON t.router = k.router AND t.snapshot_date < k.newest AND t.snapshot_date < DATE'{cutoff}'
+            WHEN MATCHED THEN DELETE""")
+        old_only = spark.sql(f"SELECT count(*) n FROM (SELECT router FROM {T(t)} GROUP BY router "
+                             f"HAVING max(snapshot_date) < DATE'{cutoff}')").first().n
+        print(f"Retention: {t} keeps snapshots from {cutoff} on ({old_only} router(s) kept at their newest)")
+
+def _delete_keys(keys):
+    """Delete bronze/silver rows for router-dates about to be re-written."""
+    for t in ("bronze_ipccm_route", "silver_ipccm_vrf_route"):
+        if spark.catalog.tableExists(T(t)):
+            for snap, rs in keys.groupby("snapshot_date").router:
+                lst = ",".join(f"'{r}'" for r in rs)
+                spark.sql(f"DELETE FROM {T(t)} WHERE snapshot_date = DATE'{snap}' AND router IN ({lst})")
+
+
+# =============================================================================
+# GOLD - rebuilt in full each run from latest silver snapshot per router
+# =============================================================================
+def build_gold():
+    """Build gold_ipccm_prefix_site_map and gold_ipccm_vrf_summary. Returns (map_df, summary_df)."""
+    from pyspark.sql.window import Window
+    s = _read("silver_ipccm_vrf_route")
+    if s is None:
+        print("silver_ipccm_vrf_route does not exist yet: no route captures were loaded, so gold is not built.")
+        return None, None
+    scope_routers, scope_vrfs = load_scope()
+    if scope_routers is not None:
+        s = s.filter(F.col("router").isin(sorted(scope_routers)) & F.col("vrf").isin(sorted(scope_vrfs)))
+    ports = _read("silver_router_ports", PORTS_TABLE)
+    dmap = _read("gold_dodnet_ccsd_vrf_map", DODNET_MAP_TABLE)
+    # Latest snapshot per router; older ones are flagged is_carried_forward
+    latest = s.groupBy("router").agg(F.max("snapshot_date").alias("snapshot_date"))
+    newest = latest.agg(F.max("snapshot_date")).first()[0]
+    s = (s.join(latest, ["router", "snapshot_date"])
+          .withColumn("newest_snapshot_date", F.lit(newest))
+          .withColumn("is_carried_forward", F.col("snapshot_date") < F.lit(newest)))
+
+    # Inventory lookup: one row per (router, interface), first STANDARD description
+    p = (ports.filter(F.col("desc_format") == "STANDARD")
+         .withColumn("rn", F.row_number().over(
+             __import__("pyspark.sql.window", fromlist=["Window"]).Window
+             .partitionBy("router", "interface").orderBy("desc_index")))
+         .filter("rn = 1")
+         .select("router", F.col("interface").alias("attachment_interface"),
+                 F.col("ccsd").alias("vrf_ccsd"), F.col("service_id").alias("inventory_service_id"),
+                 "service_name", F.col("ip_address").alias("inventory_ip_address"),
+                 "far_end", F.col("status").alias("inventory_status"),
+                 F.col("routing").alias("inventory_routing"), "bandwidth", "port_role",
+                 F.col("parent_ccsd").alias("physical_ccsd")))
+
+    # DoDNet lookup: one row per VRF CCSD; sites/agencies as sorted comma lists
+    d = (dmap.filter(F.col("vrf_ccsd").isNotNull())
+         .groupBy("vrf_ccsd")
+         .agg(F.concat_ws(",", F.array_sort(F.collect_set("site_identifier"))).alias("dodnet_site_identifiers"),
+              F.size(F.collect_set("site_identifier")).alias("dodnet_site_count"),
+              F.concat_ws(",", F.array_sort(F.collect_set("des_agency"))).alias("dodnet_agencies")))
+
+    # Customer routes with an exit interface -> inventory -> DoDNet, plus consistency checks
+    cust = (s.filter(F.col("route_kind").isin("PE_CE_LINK", "CE_LEARNED_BGP", "STATIC"))
+              .filter(F.col("attachment_interface").isNotNull()))
+    g = (cust.join(p, ["router", "attachment_interface"], "left")
+             .join(d, "vrf_ccsd", "left")
+             .withColumn("service_id_matches_inventory",
+                         F.col("service_id") == F.col("inventory_service_id"))
+             .withColumn("next_hop_matches_inventory_ip",
+                         F.when(F.col("route_kind") == "PE_CE_LINK", None)
+                          .otherwise(F.col("next_hop") == F.col("inventory_ip_address")))
+             .withColumn("is_dodnet", F.col("dodnet_site_count").isNotNull()))
+    cols = ["snapshot_date", "captured_at", "router", "vrf", "service_id", "service_name", "route_kind",
+            "prefix", "network_ip", "prefix_len", "ip_start", "ip_end", "next_hop", "attachment_interface",
+            "attachment_subnet", "attachment_method", "vrf_ccsd", "physical_ccsd", "far_end",
+            "inventory_status", "inventory_routing", "bandwidth", "port_role", "inventory_service_id",
+            "inventory_ip_address", "service_id_matches_inventory", "next_hop_matches_inventory_ip",
+            "is_dodnet", "dodnet_site_identifiers", "dodnet_site_count", "dodnet_agencies",
+            "age_text", "age_seconds", "newest_snapshot_date", "is_carried_forward", "source_format"]
+    g = g.select(*cols).dropDuplicates(["router", "vrf", "prefix", "attachment_interface", "next_hop"])
+    # Flag subnets seen in several VRFs / routers (IP alone is ambiguous there)
+    from pyspark.sql.window import Window
+    g = (g.withColumn("vrfs_with_same_prefix",
+                      F.size(F.collect_set("vrf").over(Window.partitionBy("router", "prefix"))))
+          .withColumn("routers_with_same_prefix",
+                      F.size(F.collect_set("router").over(Window.partitionBy("prefix")))))
+    _write(g, "gold_ipccm_prefix_site_map")
+
+    # Router x VRF summary: counts by route_kind, compared with inventory attachments
+    summ = (s.groupBy("snapshot_date", "newest_snapshot_date", "is_carried_forward", "router", "vrf", "service_id")
+             .agg(F.count("*").alias("route_paths"),
+                  F.countDistinct("prefix").alias("prefixes"),
+                  *[F.sum(F.when(F.col("route_kind") == k, 1).otherwise(0)).alias(k.lower())
+                    for k in ["PE_CE_LINK", "CE_LEARNED_BGP", "STATIC", "REMOTE_PE", "AGGREGATE_NULL0", "DEFAULT_ROUTE"]],
+                  F.countDistinct("remote_pe_loopback").alias("remote_pe_count"),
+                  F.countDistinct("attachment_interface").alias("local_interfaces"),
+                  F.min("age_seconds").alias("newest_route_age_seconds"),
+                  F.first("source_format", True).alias("source_format")))
+    inv = (p.filter(F.col("inventory_service_id").isNotNull())
+             .groupBy("router", F.col("inventory_service_id").alias("service_id"))
+             .agg(F.count("*").alias("inventory_attachments"), F.first("service_name").alias("service_name")))
+    summ = (summ.join(inv, ["router", "service_id"], "left")
+                .withColumn("vrf_in_inventory", F.col("inventory_attachments").isNotNull()))
+    _write(summ, "gold_ipccm_vrf_summary")
+    return g, summ
+
+
+# =============================================================================
+# MAIN - load -> retention -> gold -> freshness check (stale data fails the job)
+# =============================================================================
+def main():
+    log = load_routes()
+    apply_retention()
+    g, summ = build_gold()
+    if g is None:
+        if FAIL_IF_STALE:
+            raise RuntimeError("No IPCCM route captures loaded yet: upload a show-commands tar to " + LANDING)
+        return log, None, None
+    gg = g.groupBy("route_kind", "is_dodnet").count().orderBy("route_kind", "is_dodnet")
+    print("\ngold_ipccm_prefix_site_map:"); gg.show(truncate=False)
+    print(f"customer subnets: {g.count():,}  matched to a VRF CCSD: {g.filter('vrf_ccsd IS NOT NULL').count():,}"
+          f"  on DoDNet circuits: {g.filter('is_dodnet').count():,}")
+    stats = summ.agg(F.max("newest_snapshot_date").alias("newest"),
+                     F.countDistinct("router").alias("routers"),
+                     F.countDistinct(F.when(F.col("is_carried_forward"), F.col("router"))).alias("carried")).first()
+    age = (datetime.now(timezone.utc).date() - stats.newest).days
+    print(f"Newest capture: {stats.newest} ({age} days old); {stats.routers} routers, "
+          f"{stats.carried} shown from an earlier capture (missing or login error this week)")
+    if age > MAX_AGE_DAYS:
+        msg = (f"STALE: newest IPCCM capture is {age} days old (limit {MAX_AGE_DAYS}). The tables still show the "
+               f"last available data; upload this week's show-commands tar to {LANDING}.")
+        print(msg)
+        if FAIL_IF_STALE:
+            raise RuntimeError(msg)
+    return log, g, summ
+
+if __name__ == "__main__":
+    if "spark" not in globals():          # Python file job task: no notebook `spark`
+        from pyspark.sql import SparkSession
+        spark = SparkSession.builder.getOrCreate()
+    main()
