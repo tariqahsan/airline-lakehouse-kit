@@ -1,0 +1,36 @@
+command: ["python", "app.py"]
+env:
+  # Flows (LIVE) - same sliding 30-min view the hop tree and flow explorer read.
+  - name: SOURCE_TABLE
+    value: "databricks_catalog_prod_oe1.global_routing.current_flows_30min"
+  # Router lat/long for the Geo Map. Use the same table the flow explorer app uses.
+  - name: COORDS_TABLE
+    value: "databricks_catalog_prod_oe1.global_routing.dim_router_coords"
+  # Optional: router location names (Source_Router/DISN_GeoLoc, Destination_Router/CUS_GeoLoc).
+  - name: META_TABLE
+    value: ""
+  # Event ID filter - Somanath's event table (Xyler, 12/15; Somanath to confirm location).
+  # A flow gets an event when one of the event's affected_customers is a router on the flow.
+  - name: EVENT_TABLE
+    value: "databricks_catalog_prod_oe1.global_routing_dev_somanath_dandibhotla_civ.gold_global_routing_rt"
+  - name: EVENT_KEY_COLS
+    value: "affected_customers"
+  - name: EVENT_ID_COL
+    value: ""                       # blank = auto-detect event_id; if none, uses event_type @ event start
+  - name: EVENT_WHERE
+    value: "capture_tool = 'Global_Routing'"
+  - name: EVENT_MAX_ROWS
+    value: "20000"
+  # COCOM / region - BAH-built authoritative CCSD reference (logical_ccsd -> cocom, region).
+  - name: CCSD_REF_TABLE
+    value: "databricks_catalog_prod_oe1.dco.pl_ccsd_logical_interface_reference"
+  # Optional later: customer router -> purchaser name from the MDF (Somanath to name the table).
+  - name: CUSTOMER_MAP_TABLE
+    value: ""
+  # Basemap: same CARTO dark_all key the CX dashboard and flow explorer use.
+  - name: CARTO_API_KEY
+    value: "cb1_2r4t_1_4c867a0b5c50c91fcf8112e7"
+  - name: CACHE_TTL_SECONDS
+    value: "60"
+  - name: DATABRICKS_HTTP_PATH
+    value: "/sql/1.0/warehouses/c6d187f1e5456125"

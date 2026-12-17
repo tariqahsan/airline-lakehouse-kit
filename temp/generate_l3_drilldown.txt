@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+generate_l3_drilldown.py  -  Global Routing Level 3 Drilldown (GLOBAL-52)
+
+One "single pane of glass" page that puts the Geo Map, the Logical View
+(destination-rooted hop tree) and the Complete Flow Table side by side, all
+driven by ONE shared filter state:
+
+  * Header filters : Region/COCOM, Customer, Event ID, free-text IP/router search
+  * Jump buttons   : Geo Map | Logical View | Complete Flow Table
+  * Cross-filtering: click a router on the map or in the tree -> every section
+                     filters to flows through that router; click a table row ->
+                     that flow is highlighted on the map and in the tree.
+
+This is for general use of the Global Routing tool (not tied to one event);
+the Event ID filter is optional and defaults to "All".
+
+Data
+  SOURCE_TABLE      current flows (current_flows_30min)               [required]
+  COORDS_TABLE      router -> latitude/longitude (dim_router_coords)   [required for the map]
+  META_TABLE        optional location names (dim_circuit)
+  CCSD_REF_TABLE    dco.pl_ccsd_logical_interface_reference (BAH-built, authoritative):
+                    logical_ccsd -> cocom, region. A flow's source/destination COCOM is
+                    the COCOM of the first CCSD on its path from that end.
+  CUSTOMER_MAP_TABLE optional labels: <site>, <customer> (e.g. MDF purchaser, later)
+  EVENT_TABLE       Somanath's gold_global_routing_rt. A flow gets an event when one of
+                    the event's affected_customers is a router on the flow.
+
+Without CCSD_REF_TABLE the COCOM is estimated from the DISA theater letter in
+backbone router names (W=NORTHCOM, E=EUCOM, P=INDOPACOM, C=CENTCOM). With it,
+CCSDs not in the reference show as UNMAPPED (no guessing). Customer = the
+customer router name at either end of the flow.
+
+Usage
+  App      : app.py calls build_payload() + render_shell(); browser fetches /api/data
+  Offline  : python generate_l3_drilldown.py --csv flows.csv --coords-csv coords.csv --out l3.html
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+try:
+    import pandas as pd
+except ImportError:
+    print("ERROR: pip install pandas")
+    sys.exit(1)
+
+
+# ── Delta access (app service-principal OAuth, same as the other GR apps) ────
+def run_sql(query):
+    from databricks import sql
+    from databricks.sdk.core import Config
+    cfg = Config()
+    with sql.connect(server_hostname=cfg.host,
+                     http_path=os.environ["DATABRICKS_HTTP_PATH"],
+                     credentials_provider=lambda: cfg.authenticate) as conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+            return cur.fetchall_arrow().to_pandas()
+
+
+def load_table(name, limit=None, where=None):
+    q = f"SELECT * FROM {name}"
+    if where:
+        q += f" WHERE {where}"
+    if limit:
+        q += f" LIMIT {int(limit)}"
+    return run_sql(q)
+
+
+def _cols(df):
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    return df, {c.lower(): c for c in df.columns}
+
+
+def _s(v):
+    if v is None:
+        return ""
+    if isinstance(v, float) and pd.isna(v):
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() in ("nan", "none", "null") else s
+
+
+def _f(v):
+    s = _s(v)
+    if s == "" or s.upper() == "N/A":
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# ── Flow_Path parser (same grammar as the flow explorer / hop tree) ──────────
+def parse_hops(path_str):
+    path_str = (path_str or "").strip()
+    if not path_str:
+        return []
+
+    def _mesh_repl(m):
+        ms, loss = m.group(1), m.group(2)
+        return f'  --(UJP_MESH, {ms}ms, {loss})-->  ' if loss else f'  --(UJP_MESH, {ms}ms)-->  '
+    cleaned = re.sub(r'\s*->\s*\[UJP_MESH\s*--\s*([\d.]+)\s*ms\s*(?:,\s*(\d+|N/A))?\s*-->\s*\]\s*->\s*',
+                     _mesh_repl, path_str)
+    cleaned = re.sub(r'\s*->\s*\[UJP_MESH\s*,\s*([\d.]+)\s*ms\s*(?:,\s*(\d+|N/A))?\s*\]\s*->\s*',
+                     _mesh_repl, cleaned)
+    parts = re.split(r'\s*--\([^)]+\)-->\s*', cleaned)
+    links = re.findall(r'--\(([^)]+)\)-->', cleaned)
+
+    def clean(raw):
+        raw = re.sub(r'\s*->\s*\[[^\]]*\]\s*$', '', raw.strip())
+        return re.sub(r'\s*->\s*$', '', raw).strip()
+
+    hops = [{"node": clean(parts[0]), "ms": None, "ccsd": "", "mesh": False, "loss": None}]
+    for i, raw in enumerate(links):
+        tok = [t.strip() for t in raw.split(",")]
+        li = next((k for k in range(1, len(tok))
+                   if re.match(r'^[\d.]+\s*ms$', tok[k], re.I) or tok[k].upper() == "N/A"), None)
+        ccsd = ",".join(tok[:li]) if li else (tok[0] if tok else "")
+        ms = loss = None
+        if li is not None:
+            m = re.match(r"([\d.]+)\s*ms", tok[li], re.I)
+            if m:
+                ms = float(m.group(1))
+            if li + 1 < len(tok) and tok[li + 1].upper() != "N/A":
+                try:
+                    loss = float(tok[li + 1])
+                except ValueError:
+                    loss = None
+        node = clean(parts[i + 1]) if i + 1 < len(parts) else "?"
+        hops.append({"node": node, "ms": ms, "ccsd": ccsd, "mesh": ccsd == "UJP_MESH", "loss": loss})
+    return hops
+
+
+# ── Region / COCOM + customer derivation ──────────────────────────────────────
+THEATER_COCOM = {"W": "NORTHCOM", "E": "EUCOM", "P": "INDOPACOM", "C": "CENTCOM"}
+# Only suffixes that can't be a US state code, so they're safe to trust.
+COUNTRY_COCOM = {
+    **{c: "CENTCOM" for c in ("SA", "KW", "QA", "BH", "AE", "IQ", "AF", "JO", "EG", "OM", "SY", "YE", "UZ", "KG", "TJ")},
+    **{c: "AFRICOM" for c in ("DJ", "ET", "KE", "GH", "SN", "NG", "UG", "CM", "TN", "LY", "SO", "BF")},
+    **{c: "INDOPACOM" for c in ("JP", "JA", "KR", "KS_KR", "AU", "GU", "PH", "SG", "TH", "IN", "NZ", "DG")},
+    **{c: "EUCOM" for c in ("IT", "GB", "UK", "ES", "BE", "NL", "PL", "TR", "GR", "NO", "RO", "PT", "IS", "EE", "LT", "LV", "HU", "BG", "XK")},
+}
+US_STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
+                "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR VI".split())
+
+
+def theater_cocom(router):
+    m = re.match(r'^U[A-Z]{2}([A-Z])', router or "")
+    return THEATER_COCOM.get(m.group(1)) if m else None
+
+
+def suffix_cocom(site):
+    suf = (site or "").rsplit("_", 1)[-1].upper() if "_" in (site or "") else ""
+    if suf in COUNTRY_COCOM:
+        return COUNTRY_COCOM[suf]
+    if suf == "HI":
+        return "INDOPACOM"
+    if suf in US_STATES:
+        return "NORTHCOM"
+    return None
+
+
+def endpoint_cocom(name, hops, at_start, overrides):
+    if name in overrides:
+        return overrides[name]
+    strong = (name or "").rsplit("_", 1)[-1].upper() if "_" in (name or "") else ""
+    if strong in COUNTRY_COCOM:                      # e.g. _SA served via Europe -> still CENTCOM
+        return COUNTRY_COCOM[strong]
+    seq = hops if at_start else list(reversed(hops))
+    for h in seq:                                    # nearest backbone router's theater
+        c = overrides.get(h["node"]) or theater_cocom(h["node"])
+        if c:
+            return c
+    return suffix_cocom(name) or "UNKNOWN"
+
+
+def customer_code(site):
+    if not site or site.startswith("U"):
+        return None
+    m = re.match(r'^([A-Z0-9]{1,3})_', site)
+    return m.group(1) if m else None
+
+
+# ── Optional side tables ─────────────────────────────────────────────────────
+def load_coords(df):
+    df, low = _cols(df)
+    rc, la, lo = low.get("router"), low.get("latitude") or low.get("lat"), low.get("longitude") or low.get("lon")
+    loc_col = next((low[c] for c in ("location", "site", "city", "site_name", "installation", "base") if c in low), None)
+    coords, locs = {}, {}
+    if not (rc and la and lo):
+        return coords, locs
+    for _, r in df.iterrows():
+        n, a, b = _s(r.get(rc)), _f(r.get(la)), _f(r.get(lo))
+        if n and a is not None and b is not None:
+            coords[n] = [round(a, 5), round(b, 5)]
+            if loc_col and _s(r.get(loc_col)):
+                locs[n] = _s(r.get(loc_col))
+    return coords, locs
+
+
+def load_meta_locs(df):
+    df, low = _cols(df)
+    out = {}
+    for kc, vc in (("source_router", "disn_geoloc"), ("destination_router", "cus_geoloc")):
+        if low.get(kc) and low.get(vc):
+            for _, r in df.iterrows():
+                k, v = _s(r.get(low[kc])), _s(r.get(low[vc]))
+                if k and v:
+                    out.setdefault(k, v)
+    return out
+
+
+def load_pair_map(df, key_hints, val_hints):
+    df, low = _cols(df)
+    kc = next((low[c] for c in low if any(h in c for h in key_hints)), df.columns[0])
+    vc = next((low[c] for c in low if any(h in c for h in val_hints) and low[c] != kc), df.columns[-1])
+    return {_s(r.get(kc)): _s(r.get(vc)).upper() if "cocom" in val_hints else _s(r.get(vc))
+            for _, r in df.iterrows() if _s(r.get(kc)) and _s(r.get(vc))}
+
+
+def load_ccsd_ref(df):
+    """pl_ccsd_logical_interface_reference -> {CCSD: [COCOM, region, site_name]}.
+    'U.S. Northern Command (NORTHCOM)' is shortened to 'NORTHCOM'."""
+    df, low = _cols(df)
+    cc = low.get("logical_ccsd") or next((low[c] for c in low if "ccsd" in c), None)
+    co, rg, sn = low.get("cocom"), low.get("region"), low.get("site_name")
+    if not (cc and co):
+        raise ValueError(f"CCSD reference needs logical_ccsd + cocom columns, got {list(df.columns)}")
+    out = {}
+    for _, r in df.iterrows():
+        k, c = _s(r.get(cc)).upper(), _s(r.get(co))
+        if not k or not c:
+            continue
+        m = re.search(r"\(([A-Z]+)\)", c)
+        out.setdefault(k, [m.group(1) if m else c.upper(),
+                           _s(r.get(rg)) if rg else "", _s(r.get(sn)) if sn else ""])
+    return out
+
+
+def ref_cocom(hops, ref, from_start):
+    """COCOM/region of the first CCSD (from the source end or the destination
+    end of the path) that is in the reference table."""
+    links = hops[1:] if from_start else list(reversed(hops[1:]))
+    for h in links:
+        for c in (h["ccsd"] or "").split(","):
+            hit = ref.get(c.strip().upper())
+            if hit:
+                return hit
+    return None
+
+
+def load_events(df, id_col=None, key_cols=None):
+    """-> (events{id: label}, key_to_events{token: [ids]}). Keys are the values in
+    key_cols (default: affected_customers, else any router/site/CCSD/IP column);
+    a flow gets the event when one of those values is a router, CCSD or IP on it."""
+    df, low = _cols(df)
+    idc = (low.get(id_col.lower()) if id_col else None) or next(
+        (low[c] for c in ("event_id", "eventid", "event.id") if c in low), None)
+    if not idc:
+        idc = next((low[c] for c in low if "event" in c and c.endswith("id")), None)
+    tc = low.get("event_type")
+    stc = next((low[c] for c in low if c.startswith("event_st")), None)
+    if key_cols:
+        keyc = [low[c.strip().lower()] for c in key_cols.split(",") if c.strip().lower() in low]
+    elif "affected_customers" in low:
+        keyc = [low["affected_customers"]]
+    else:
+        keyc = [low[c] for c in low if low[c] != idc and
+                any(h in c for h in ("customer", "router", "node", "ccsd", "circuit", "ip", "site", "device", "host"))]
+    if not keyc:
+        raise ValueError(f"no event key column in {list(df.columns)}")
+    labc = tc or next((low[c] for c in ("summary", "title", "description", "event_name", "severity") if c in low), None)
+    events, k2e = {}, {}
+    for _, r in df.iterrows():
+        eid = _s(r.get(idc)) if idc else ""
+        if not eid and tc:                        # no id column: event_type @ start time
+            eid = (_s(r.get(tc)) + " @ " + _s(r.get(stc))[:16].replace("T", " ")).strip(" @")
+        if not eid:
+            continue
+        lab = _s(r.get(labc)) if labc else ""
+        events.setdefault(eid, lab[:80] if idc else "")
+        for c in keyc:
+            v = r.get(c)
+            vals = list(v) if hasattr(v, "__iter__") and not isinstance(v, str) else [v]   # array<string> or text
+            for tok in (t for x in vals for t in re.split(r"[,;\s\[\]\"']+", _s(x))):
+                if len(tok) >= 3:
+                    k2e.setdefault(tok.upper(), set()).add(eid)
+    return events, {k: sorted(v) for k, v in k2e.items()}
+
+
+# ── Build the browser payload ────────────────────────────────────────────────
+def build_flows(df, ccsd_ref=None, k2e=None):
+    ccsd_ref = ccsd_ref or {}
+    k2e = k2e or {}
+    df, low = _cols(df)
+    g = lambda r, c: r.get(low.get(c.lower(), c))
+    flows, prouters, seen = [], set(), set()
+    for _, r in df.iterrows():
+        src, dst, path = _s(g(r, "Source")), _s(g(r, "Destination")), _s(g(r, "Flow_Path"))
+        if not src or not dst or not path:
+            continue
+        si, di = _s(g(r, "Source_IP")), _s(g(r, "Dest_IP"))
+        key = (si, di, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        hops = parse_hops(path)
+        if len(hops) < 2:
+            continue
+        for i, h in enumerate(hops):
+            if h["mesh"] and i > 0:
+                prouters.add(hops[i - 1]["node"]); prouters.add(h["node"])
+        n = len(hops)
+        cum, cl, run, runl, hasl = [0.0] * n, [None] * n, 0.0, 0.0, False
+        for i in range(n - 1, -1, -1):            # cumulative toward destination
+            if i < n - 1:
+                run += hops[i + 1]["ms"] or 0.0
+                if hops[i + 1]["loss"] is not None:
+                    hasl = True; runl += hops[i + 1]["loss"]
+            cum[i] = round(run, 3)
+            cl[i] = round(runl, 3) if hasl else None
+        evs = set()
+        if k2e:
+            toks = {h["node"].upper() for h in hops} | {h["ccsd"].upper() for h in hops if h["ccsd"]} | {si.upper(), di.upper()}
+            for t in toks:
+                evs.update(k2e.get(t, ()))
+        # Customer = the customer router name at either end (Xyler, Dec 2026); MDF later
+        cus = sorted({n for n in (src, dst) if n and not n.startswith("U")})
+        if ccsd_ref:                              # authoritative: CCSD -> COCOM reference
+            a, b = ref_cocom(hops, ccsd_ref, True), ref_cocom(hops, ccsd_ref, False)
+            sc, sr = (a[0], a[1]) if a else ("UNMAPPED", "")
+            dc, dr = (b[0], b[1]) if b else ("UNMAPPED", "")
+        else:                                     # fallback: DISA theater letter in router names
+            sc, dc, sr, dr = endpoint_cocom(src, hops, True, {}), endpoint_cocom(dst, hops, False, {}), "", ""
+        flows.append({
+            "id": _s(g(r, "Flow_ID")), "s": src, "d": dst, "si": si, "di": di,
+            "t": round(_f(g(r, "Total_Latency_ms")) or 0.0, 3),
+            "tpl": _f(g(r, "Total_Packet_Loss")),
+            "ls": _s(g(r, "last_seen"))[:19].replace("T", " "),
+            "sc": sc, "dc": dc, "sr": sr, "dr": dr,
+            "cu": cus, "ev": sorted(evs),
+            "h": [[h["node"], h["ccsd"], h["ms"], 1 if h["mesh"] else 0, cum[i], cl[i], h["loss"]]
+                  for i, h in enumerate(hops)],
+        })
+    return flows, sorted(prouters)
+
+
+def build_payload(flows_df, coords_df=None, meta_df=None, ccsd_ref_df=None,
+                  customer_df=None, events_df=None, event_id_col=None, event_key_cols=None, title=None):
+    notes = []
+    coords, locs = load_coords(coords_df) if coords_df is not None else ({}, {})
+    if coords_df is None:
+        notes.append("No COORDS_TABLE: Geo Map has no router positions.")
+    if meta_df is not None:
+        for k, v in load_meta_locs(meta_df).items():
+            locs.setdefault(k, v)
+    ccsd_ref = load_ccsd_ref(ccsd_ref_df) if ccsd_ref_df is not None else {}
+    if ccsd_ref_df is None:
+        notes.append("No CCSD_REF_TABLE: COCOM is estimated from router theater letters.")
+    cust_labels = load_pair_map(customer_df, ("code", "site", "key", "prefix"), ("customer", "name", "label")) if customer_df is not None else {}
+    events, k2e = ({}, {})
+    if events_df is not None:
+        events, k2e = load_events(events_df, event_id_col, event_key_cols)
+    flows, prouters = build_flows(flows_df, ccsd_ref, k2e)
+    used = {h[0] for f in flows for h in f["h"]}
+    return {
+        "title": title or "Global Routing · Level 3 Drilldown",
+        "flows": flows, "prouters": prouters,
+        "coords": {k: v for k, v in coords.items() if k in used},
+        "locs": {k: v for k, v in locs.items() if k in used},
+        "customers": cust_labels, "events": events,
+        "has_events": events_df is not None, "cocom_source": "reference" if ccsd_ref else "estimated",
+        "notes": notes,
+    }
+
+
+def build_live(env=os.environ):
+    def opt(var, **kw):
+        name = env.get(var, "").strip()
+        if not name:
+            return None
+        try:
+            return load_table(name, **kw)
+        except Exception as e:
+            print(f"({var}) skipped: {e}")
+            return None
+    flows_df = load_table(env.get("SOURCE_TABLE", "databricks_catalog_prod_oe1.global_routing.current_flows_30min"))
+    return build_payload(
+        flows_df,
+        coords_df=opt("COORDS_TABLE"), meta_df=opt("META_TABLE"),
+        ccsd_ref_df=opt("CCSD_REF_TABLE"), customer_df=opt("CUSTOMER_MAP_TABLE"),
+        events_df=opt("EVENT_TABLE", limit=int(env.get("EVENT_MAX_ROWS", "20000")),
+                      where=env.get("EVENT_WHERE") or None),
+        event_id_col=env.get("EVENT_ID_COL") or None,
+        event_key_cols=env.get("EVENT_KEY_COLS") or None)
+
+
+def tile_url(env=os.environ):
+    t = env.get("TILE_URL", "").strip()
+    if t:
+        return t
+    k = env.get("CARTO_API_KEY", "").strip()
+    return ("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=" + k) if k else ""
+
+
+# ── HTML ─────────────────────────────────────────────────────────────────────
+HTML_PATH = Path(__file__).with_name("l3_drilldown.html")
+
+
+def render_shell(tile, data=None):
+    """data=None -> page fetches ./api/data (app mode). data=dict -> inlined (offline)."""
+    html = HTML_PATH.read_text(encoding="utf-8")
+    inline = "null" if data is None else json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    return html.replace("__TILE_URL__", json.dumps(tile)).replace("__INLINE_DATA__", inline)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Global Routing Level 3 Drilldown (offline build)")
+    ap.add_argument("--source", help="flows Delta table (uses Databricks SQL)")
+    ap.add_argument("--csv", help="flows CSV for offline testing")
+    ap.add_argument("--coords-csv"); ap.add_argument("--coords-table")
+    ap.add_argument("--events-csv"); ap.add_argument("--event-id-col"); ap.add_argument("--ccsd-ref-csv")
+    ap.add_argument("--out", default="l3_drilldown_offline.html")
+    a = ap.parse_args()
+    if a.csv:
+        fdf = pd.read_csv(a.csv)
+    elif a.source:
+        fdf = load_table(a.source)
+    else:
+        ap.error("--csv or --source required")
+    cdf = pd.read_csv(a.coords_csv) if a.coords_csv else (load_table(a.coords_table) if a.coords_table else None)
+    edf = pd.read_csv(a.events_csv) if a.events_csv else None
+    rdf = pd.read_csv(a.ccsd_ref_csv) if a.ccsd_ref_csv else None
+    payload = build_payload(fdf, coords_df=cdf, ccsd_ref_df=rdf, events_df=edf, event_id_col=a.event_id_col)
+    Path(a.out).write_text(render_shell(tile_url(), payload), encoding="utf-8")
+    print(f"{len(payload['flows'])} flows | {len(payload['coords'])} placed routers | "
+          f"{len(payload['events'])} events -> {a.out}")
+
+
+if __name__ == "__main__":
+    main()
