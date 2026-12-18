@@ -1,0 +1,96 @@
+Mostly, yes. With the new script, every run rebuilds gold using only:
+- the **routers** that carry a DoDNet NIPR circuit (from `gold_dodnet_ccsd_vrf_map`), and
+- the **NIPR VRF**, DKL300316.
+
+The old all-router rows still in bronze and silver are ignored, so after **one run** of the new script, `gold_ipccm_prefix_site_map` and `gold_ipccm_vrf_summary` are clean without any extra SQL.
+
+**One thing it does not do:** a DoDNet router also serves NIPR customers that aren't DoDNet sites, on other ports. Their subnets stay in gold with `is_dodnet = false`; my local test had 108 of them on UJEWWPA030. I kept them because the uniqueness checks in `nipr_subnet_coverage.sql` use them to spot subnets shared between DoDNet and other customers. To see only DoDNet sites, filter on `is_dodnet = true` or use Dr. Fransen's Q1. If you'd rather gold held only DoDNet rows, that's a one-line change I can make.
+
+## Cleaning the existing rows (one time)
+
+Only bronze and silver need cleaning; gold is rebuilt on the next run. Run these in order in the SQL editor.
+
+```sql
+USE CATALOG databricks_catalog_prod_oe1;
+USE SCHEMA global_routing;
+
+-- 1. Preview: rows that will be kept vs removed (run this first, nothing is changed)
+SELECT CASE WHEN vrf = 'DKL300316'
+             AND router IN (SELECT router FROM gold_dodnet_ccsd_vrf_map
+                            WHERE service_name = 'NIPR' AND router IS NOT NULL)
+            THEN 'keep' ELSE 'remove' END AS action,
+       COUNT(*) AS rows, COUNT(DISTINCT router) AS routers
+FROM silver_ipccm_vrf_route
+GROUP BY 1;
+
+-- 2. Remove every VRF except NIPR
+DELETE FROM silver_ipccm_vrf_route WHERE vrf <> 'DKL300316';
+DELETE FROM bronze_ipccm_route     WHERE vrf <> 'DKL300316';
+
+-- 3. Remove routers with no DoDNet NIPR circuit
+DELETE FROM silver_ipccm_vrf_route
+WHERE router NOT IN (SELECT router FROM gold_dodnet_ccsd_vrf_map
+                     WHERE service_name = 'NIPR' AND router IS NOT NULL);
+DELETE FROM bronze_ipccm_route
+WHERE router NOT IN (SELECT router FROM gold_dodnet_ccsd_vrf_map
+                     WHERE service_name = 'NIPR' AND router IS NOT NULL);
+
+-- 4. Check: should show only DKL300316, about 127 routers or fewer
+SELECT vrf, COUNT(DISTINCT router) AS routers, COUNT(*) AS rows
+FROM silver_ipccm_vrf_route GROUP BY vrf;
+```
+
+Then run the job once, which rebuilds gold.
+
+**Before you delete:**
+- **Deploy the new script first.** The old one would keep re-adding all routers.
+- **These deletes can't easily be undone,** apart from Delta time travel. The tars are still in the volume, so switching to `IPCCM_SCOPE=ALL` later (e.g. for DISN) would require reloading them with `IPCCM_REPROCESS=true`.
+- `ipccm_ingest_log` is left as it is: it's a run history, and the extra rows do no harm.
+- If step 3 errors on the `NOT IN (SELECT …)` subquery, send me a screenshot and I'll give you a version that avoids it.
+
+## Juniper rows
+
+Each row records its capture format in a `source_format` column: `JUNOS_FWD_TABLE` means Juniper, `IOSXR_SHOW_ROUTE` means Cisco.
+
+```sql
+USE CATALOG databricks_catalog_prod_oe1;
+USE SCHEMA global_routing;
+
+-- J1. Did the Juniper files load? One row per router file
+SELECT snapshot_date, router, status, route_rows, vrf_count, unparsed_lines
+FROM ipccm_ingest_log
+WHERE source_format = 'JUNOS_FWD_TABLE'
+ORDER BY router;
+
+-- J2. Juniper subnets in gold (DoDNet first)
+SELECT router, vrf, route_kind, prefix, next_hop, attachment_interface, vrf_ccsd,
+       is_dodnet, dodnet_site_identifiers, dodnet_agencies, snapshot_date, is_carried_forward
+FROM gold_ipccm_prefix_site_map
+WHERE source_format = 'JUNOS_FWD_TABLE'
+ORDER BY is_dodnet DESC, router, prefix;
+
+-- J3. Juniper vs Cisco totals in gold
+SELECT coalesce(source_format, 'IOSXR_SHOW_ROUTE') AS source_format,
+       COUNT(DISTINCT router) AS routers,
+       COUNT(*)               AS subnets,
+       COUNT_IF(is_dodnet)    AS dodnet_subnets
+FROM gold_ipccm_prefix_site_map
+GROUP BY 1;
+
+-- J4. Juniper VRF summary (one row per router + VRF)
+SELECT *
+FROM gold_ipccm_vrf_summary
+WHERE source_format = 'JUNOS_FWD_TABLE'
+ORDER BY router;
+
+-- J5. Raw Juniper lines for one router (e.g. the line you photographed)
+SELECT router, vrf, prefix, next_hop, interface, line_no, raw_line
+FROM bronze_ipccm_route
+WHERE source_format = 'JUNOS_FWD_TABLE'
+  AND router = 'UJEPELM030'
+  AND prefix = '131.63.20.194/32';
+```
+
+**If J1 returns nothing,** the July tar hasn't been loaded with the new script yet. Run the job with `IPCCM_ONLY_FILES = show-commands_20260725.tar` and `IPCCM_FAIL_IF_STALE = false`, then try again.
+
+**Why not filter on names starting `UJEP`:** 149 Juniper-style routers are `UJEW…`, not `UJEP…`, so a name filter would miss them. `source_format` comes from the file content, so it catches every Juniper router.
